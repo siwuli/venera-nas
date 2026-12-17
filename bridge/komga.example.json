@@ -1,0 +1,13 @@
+{
+  "bind": "0.0.0.0",
+  "port": 8092,
+  "media": "/media",
+  "stage": "/state/queue",
+  "direct": true,
+  "komga_url": "http://komga:25600",
+  "api_key": "",
+  "roots": {
+    "Comics": {"name": "漫画", "id": ""},
+    "Serial": {"name": "连载", "id": ""}
+  }
+}

@@ -1,0 +1,80 @@
+# Venera NAS
+
+在 Android 上选漫画和章节，保存到自己的漫画库。首页的服务器卡片可以修改默认目录、测试连接、查看进度和最近的入库记录。支持详情页下载和本地收藏批量下载。
+
+[下载 ARM64 安装包](https://github.com/siwuli/venera-nas/releases/latest) · [接收服务](bridge/) · [原版说明](UPSTREAM.md) · [GPLv3](LICENSE)
+
+这是基于 [Venera 1.6.3](https://github.com/venera-app/venera/tree/a0eba914f4c2a84ac1bc925adec2baabe920b9be) 的独立分支。Android 包名为 `com.github.wgh136.vennas`，可与原版共存。安装包没有预置用户、图源、漫画、下载地址或密钥。请仅下载有权保存的内容。
+
+## 连接方式
+
+| 方式 | 需要填写 | 适合的情况 |
+|---|---|---|
+| 接收服务 | Bridge URL、令牌，自签名证书另填 SHA-256 指纹 | NAS 可以运行一个小服务，希望尽量由服务器下载 |
+| Komga + WebDAV | Komga URL、API Key、WebDAV 根目录 URL、用户名和密码 | 已有可写 WebDAV，不想部署 Bridge |
+
+[Komga 的导入功能](https://komga.org/docs/guides/import-books/)处理服务器上已有的书籍。Komga 模式会直接查询其[漫画库列表](https://komga.org/docs/openapi/get-libraries/)，使用 WebDAV 写入文件，再请求[扫描该库](https://komga.org/docs/openapi/library-scan/)。仅有 Komga URL 和 API Key 无法上传书籍。
+
+## 手机操作
+
+1. 如要迁移，先在原版「设置 → 应用」导出应用数据，在新应用导入。保留原版直到核对结束。导出文件可能包含 Cookie 和账号配置，请妥善保管。本地漫画文件需单独处理。
+2. 在首页点击「连接漫画库」或调节图标。填写地址，点「测试连接」确认库列表，再点「验证并保存」。同一时间使用一组连接。队列有任务时不可切换服务器。
+3. 点首页服务器名称可设默认位置。漫画详情点「下载到服务器」，选章节，再选择库、可选子目录和系列文件夹。批量任务按书名分文件夹。应用会记住上次选择的库及子目录。
+4. 首页下载图标打开任务队列。暂停、重试或取消在这里操作。最近入库记录只保留最近 12 本，不能代替漫画库实际状态。应用被系统回收后，重开队列点开始以恢复。
+5. 每章生成一个带 ComicInfo.xml 的 CBZ。重复提交到相同位置会跳过已存在的同一文件。已有文件不被覆盖。无分章的作品作为单章处理。该分支的下载按钮走按页下载，不使用原版的整包下载选项。
+
+## WebDAV 目录映射
+
+例如 Komga 的书库指向服务器目录 `/data/Comics`。如果 WebDAV URL 已指向 Comics 目录，库的相对目录留空。如果 URL 指向它的父目录，填写 `Comics`。再填写子目录「科幻」、系列文件夹「示例书」，最终文件将写到 `Comics/科幻/示例书/`。每个库独立记住其 WebDAV 映射。
+
+* 支持带子路径的服务 URL。请填写最终地址，客户端不会携带凭据跟随重定向。优先用 HTTPS。仅在可信网络中考虑明文 HTTP。
+* WebDAV 必须支持 Basic 认证、PROPFIND、MKCOL、HEAD、分块 PUT、MOVE 和 DELETE。测试连接会检查根目录读取权限，首次上传才能验证写权限。失败时尽量删除临时 .part 文件。重试会重新传输未完成的章节。单个 ZIP32 文件须小于 4 GiB。
+* API Key 需要读取库的权限。即时扫描通常需要管理员权限，无法触发时请在 Komga 手动扫描或等待定时扫描。检查 WebDAV 写入路径和 Komga 扫描路径是否一致。
+* 服务器凭据保存在应用私有文件内，不进入 Venera 自带的导出或 WebDAV 备份。下载用 WebDAV 和原版「数据同步」是两套设置。
+
+## 运行接收服务
+
+服务使用 Python 3.12 和 requests。以下示例使用 Docker Compose。将代码仓库的 bridge 目录作为工作目录。
+
+```sh
+cd bridge
+umask 077
+mkdir -p config state media/Comics media/Serial
+cp komga.example.json config/komga.json
+openssl rand -hex 32 > config/token
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+  -subj '/CN=venera-bridge' -keyout config/tls.key -out config/tls.pem
+openssl x509 -in config/tls.pem -noout -fingerprint -sha256
+```
+
+* 在 compose.yaml 中把 `./media:/media` 左边改成书库共同父目录。也可以把各库分别挂载到 `/media/Comics` 和 `/media/Serial`。准备好的目录必须允许容器用户读写，并支持同目录硬链接。
+* 编辑 config/komga.json。roots 的键要对应 /media 下的真实一级目录，name 是手机显示的库名。需要自动扫描时填写服务容器可访问的 komga_url、api_key 和每个库的 id。不配置时仍可生成 CBZ。示例中的 komga 主机名需要在同一 Docker 网络中才能解析。
+* 在 bridge/.env 中填 LAN_IP、PUID、PGID，每行一个键值对。LAN_IP 是宿主机的局域网 IP，默认只发布到回环地址。容器用户默认 UID/GID 为 1000，确保它能读取 config 并写入 state 和漫画目录。配置文件仅限服务用户读取。
+* 执行 `docker compose up -d --build`。在手机端选择「接收服务」，URL 填 `https://你的局域网地址:8092`，令牌填 config/token 内容，自签名指纹填上面命令输出的十六进制值。证书更换后要更新指纹。使用受信任证书时可不填。
+* 不用容器时，在独立工作目录放置 komga.json、token、tls.key、tls.pem，设置 media、stage、bind 和 port，使用非特权账户运行 `python3 /path/to/server.py`。限制服务仅在可信内网或 VPN 可达。不要把工作目录放进书库或静态文件服务。
+
+### 下载行为和边界
+
+接收服务为单用户设计，持有令牌即可向已配置的目录写入。请勿公开令牌或直接对公网开放端口。未完成的任务可能暂存带签名的图片 URL，队列目录应只允许服务账号访问。
+
+手机负责解析图源和提交章节。可直接获取的图片交给服务器后台下载，服务会尝试恢复重启前的任务。直下限公网 IPv4 的 HTTP/HTTPS 标准端口，无法直下、需要脚本处理或特定认证时使用手机中转。将 direct 设为 false 可关闭服务器直下。中转需要保持应用运行，图片在内存中逐页传输。WebDAV 模式始终需要手机在线。普通阅读和封面仍使用原版缓存。
+
+接收服务限制每页 48 MiB，每章最多 5000 页，临时卷至少保留 2 GiB。已暂停的临时数据约 7 天后清理。移动网络切换、图源过期、风控和系统后台限制都可能影响下载。无法联系服务器时，取消操作不保证终止已提交的任务。
+
+## 构建和测试
+
+使用 Flutter 3.41.4、JDK 17、Android SDK、NDK 28.0.13004108 和上游项目要求的 Rust 工具链。运行 `flutter pub get` 和 `flutter build apk --debug`。发行构建在 android/key.properties 中设置 storeFile、storePassword、keyAlias 和 keyPassword 后运行 `flutter build apk --release`，请使用自己的签名。常规 Flutter 构建的入口是 lib/main.dart。
+
+本次 ARM64 发行包沿用上游同版本的 Android 原生库和资源，重新编译 Dart AOT 和签名。详见 [发行构建说明](tool/BUILD.md)。仅 Android ARM64 做过真机验证。其他平台没有验证。
+
+```sh
+dart --enable-asserts tool/nas_smoke.dart /tmp/venera-smoke.cbz
+cd bridge
+python3 -m unittest -v
+```
+
+第一个测试用回环服务器模拟 Komga 和 WebDAV，检查凭据分流、流式写入、重名跳过和扫描调用。第二个测试使用临时目录，检查路径限制、取消、续传和归档。未对所有图源和 WebDAV 实现做兼容性测试。
+
+## 许可
+
+保留上游版权声明和 GPLv3 许可。2026-12-17 起本分支修改了 Android 应用标识、下载队列、首页、服务器设置和同步行为，并添加 WebDAV 流式写入及可选的接收服务。上游维护者与本分支的发行、签名和服务无关。
