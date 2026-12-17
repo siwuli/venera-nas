@@ -1,4 +1,4 @@
-import struct, zipfile, pathlib, hashlib
+import struct, zipfile, pathlib, hashlib, os
 
 
 def manifest(m):
@@ -35,12 +35,23 @@ if (
     != "af1a2690bc547049fb78f5aa8cc75414dea3a09ab41b06ee002bef200e7a6dfb"
 ):
     raise ValueError("Expected official ARM64 Venera 1.6.3 APK")
+# Upstream ships only the glyphs referenced by its own Dart code. The
+# fork's additional actions need the matching Flutter SDK icon font.
+fonts = pathlib.Path(os.environ["FLUTTER_ROOT"]) / "bin/cache/artifacts/material_fonts"
+material = next(
+    p for p in fonts.iterdir() if p.name.lower() == "materialicons-regular.otf"
+)
+font_asset = "assets/flutter_assets/fonts/MaterialIcons-Regular.otf"
 with (
     zipfile.ZipFile("original.apk") as apk,
     zipfile.ZipFile("unsigned.apk", "w", compresslevel=5) as out,
 ):
+    if font_asset not in apk.namelist():
+        raise ValueError("Missing Flutter Material icon asset")
     for item in apk.infolist():
         data = apk.read(item)
+        if item.filename == font_asset:
+            data = material.read_bytes()
         if item.filename == "AndroidManifest.xml":
             data = manifest(data)
         if item.filename.endswith("/libapp.so"):

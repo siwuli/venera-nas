@@ -25,15 +25,21 @@ class _ReaderWithLoadingState
     extends LoadingState<ReaderWithLoading, ReaderProps> {
   @override
   Widget buildContent(BuildContext context, ReaderProps data) {
+    final books = data.libraryBooks;
+    final ep = widget.initialEp ?? data.history.ep;
+    final page =
+        widget.initialPage ?? (ep == data.history.ep ? data.history.page : 1);
+    final resume = books == null ? null : resumeChapter(books, ep, page);
     return Reader(
       type: data.type,
       cid: data.cid,
       name: data.name,
       chapters: data.chapters,
       history: data.history,
-      initialChapter: widget.initialEp ?? data.history.ep,
-      initialPage: widget.initialPage ?? data.history.page,
-      initialChapterGroup: data.history.group,
+      libraryBooks: books,
+      initialChapter: resume?.position ?? ep,
+      initialPage: resume?.page ?? page,
+      initialChapterGroup: books == null ? data.history.group : null,
       author: data.author,
       tags: data.tags,
     );
@@ -59,6 +65,7 @@ class _ReaderWithLoadingState
         }
         final series = detail.series;
         final books = detail.books;
+        if (books.isEmpty) return const Res.error('漫画库中没有可阅读的章节');
         final identity = NasLibrary.historyIdentityOf(series);
         final existing = HistoryManager().find(identity.id, identity.type);
         final history = existing ?? NasLibrary.historyFor(series);
@@ -74,7 +81,7 @@ class _ReaderWithLoadingState
           if (existing != null && !readDate.isAfter(existing.time)) continue;
           if (latest == null || readDate.isAfter(latest)) {
             latest = readDate;
-            ep = i + 1;
+            ep = historyChapter(books, i + 1);
             page = book.resumePage;
           }
         }
@@ -89,6 +96,7 @@ class _ReaderWithLoadingState
             cid: series.id,
             name: series.name,
             chapters: NasLibrary.chaptersOf(books),
+            libraryBooks: books,
             history: merged,
             author: series.authors,
             tags: const [],
@@ -153,6 +161,7 @@ class ReaderProps {
 
   final ComicChapters? chapters;
 
+  final List<LibraryBook>? libraryBooks;
   final History history;
 
   final String author;
@@ -165,6 +174,7 @@ class ReaderProps {
     required this.name,
     required this.chapters,
     required this.history,
+    this.libraryBooks,
     required this.author,
     required this.tags,
   });

@@ -511,7 +511,7 @@ class _SingleBottomNaviWidgetState extends State<_SingleBottomNaviWidget>
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
             onTap: widget.onTap,
-            child: buildContent(),
+            child: Tooltip(message:widget.entry.label, child:buildContent()),
           ),
         );
       },

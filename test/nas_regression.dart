@@ -1,0 +1,85 @@
+import '../lib/network/library_models.dart';
+import '../lib/network/library_connection.dart';
+
+void check(bool ok, String label) {
+  if (!ok) throw StateError(label);
+  print('PASS $label');
+}
+
+void main() {
+  final five = LibraryBook.fromJson({
+    'name': '05',
+    'id': 'b',
+    'number': 1,
+    'sourceNumber': '1',
+    'media': {'pagesCount': 20},
+  });
+  final eight = LibraryBook.fromJson({
+    'name': '08.cbz',
+    'id': 'c',
+    'number': 2,
+  });
+  final partial = [five, eight];
+  check(
+    chapterBook([five], 1) == null && chapterBook([five], 5) == five,
+    '05.cbz is never chapter one',
+  );
+  check(
+    chapterBook([five, five], 5) == null,
+    'ambiguous numbers are not guessed',
+  );
+  check(
+    sourceChapterNumber({
+          'name': '00004 abc [0123456789abcdef]',
+          'number': 1,
+        }) ==
+        4,
+    'hashed CBZ filename',
+  );
+  check(
+    sourceChapterNumber({
+          'name': 'Vol',
+          'number': 1,
+          'metadata': {'number': '7'},
+        }) ==
+        7,
+    'direct Komga metadata',
+  );
+  check(
+    historyChapter(partial, 1) == 5 && historyChapter(partial, 2) == 8,
+    'reader to source numbering',
+  );
+  check(
+    resumeChapter(partial, 8, 12) == (position: 2, page: 12),
+    'source to reader numbering',
+  );
+  check(
+    resumeChapter(partial, 4, 17) == (position: 1, page: 1),
+    'unavailable episode does not transfer page',
+  );
+  check(
+    missingChapterIds(List.generate(8, (i) => 'e$i'), {4, 7}).join(',') ==
+        'e0,e1,e2,e3,e5,e6',
+    'only missing chapters',
+  );
+  final a = LibraryConnection({
+    'url': 'https://a.invalid',
+    'serverId': 'bridge:one',
+  });
+  final b = LibraryConnection({
+    'url': 'https://b.invalid',
+    'serverId': 'bridge:one',
+  });
+  final c = LibraryConnection({
+    'url': 'https://a.invalid',
+    'serverId': 'bridge:two',
+  });
+  check(
+    a.sameStorage(b) && !a.sameStorage(c),
+    'identity survives URL changes and isolates other servers',
+  );
+  check(
+    !a.sameStorage(LibraryConnection({'url': 'https://other.invalid'})),
+    'unknown remote isolated',
+  );
+}

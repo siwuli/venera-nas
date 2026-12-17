@@ -14,6 +14,14 @@ if len(TOKEN.strip()) < 39:
 BASE = Path(os.environ.get("MEDIA", C.get("media", "./media"))).resolve(strict=True)
 STAGE = Path(C.get("stage", BASE.parent / ".venera-queue"))
 STAGE.mkdir(mode=0o700, exist_ok=True)
+# Independent of URL, TLS certificates and rotating access tokens.
+identity_path = STAGE / ".server-id"
+if not identity_path.exists():
+    with identity_path.open("x") as identity:
+        identity.write(secrets.token_hex(16))
+SERVER_ID = identity_path.read_text().strip()
+if not re.fullmatch("[0-9a-f]{32}", SERVER_ID):
+    raise ValueError("Invalid bridge identity")
 MAX = 48 * 1024**2
 lock = threading.RLock()
 jobs = queue.Queue()
@@ -247,6 +255,12 @@ def scan(root):
             f"{base}/api/v1/libraries/{lib}/scan", timeout=12, allow_redirects=False
         )
         require(res.status_code in (200, 202, 204))
+        invalidate_index(root)
+        # Komga accepts the scan before it has imported the files.
+        for delay in (2, 6, 20):
+            timer = threading.Timer(delay, invalidate_index, args=(root,))
+            timer.daemon = True
+            timer.start()
         logging.info("Komga scan accepted %s", root)
     except Exception as e:
         logging.warning("Scan deferred: %s", type(e).__name__)
@@ -262,6 +276,88 @@ def komga():
     elif C.get("auth"):
         s.auth = tuple(C["auth"])
     return s, base.rstrip("/")
+
+
+# Snapshots are per configured library. Never hold the transfer lock during
+# a Komga request. A scan invalidates the snapshot even if a rebuild is busy.
+index_locks = {root: threading.Lock() for root in C["roots"]}
+indexes = {}
+versions = {root: 0 for root in C["roots"]}
+
+
+def invalidate_index(root):
+    versions[root] += 1
+
+
+def library_index(root):
+    require(root in index_locks)
+    with index_locks[root]:
+        version = versions[root]
+        cached = indexes.get(root)
+        if cached and cached[0] == version and cached[1] > time.monotonic():
+            return cached[2]
+        lib = C["roots"][root].get("id")
+        require(lib)
+        by_id, by_name = {}, {}
+        session, base = komga()
+        with session:
+            page = 0
+            while True:
+                res = session.get(
+                    base + "/api/v1/series",
+                    params=dict(
+                        library_id=lib, page=page, size=200, sort="created,desc"
+                    ),
+                    timeout=12,
+                    allow_redirects=False,
+                )
+                require(res.status_code == 200)
+                data = res.json()
+                rows = data["content"]
+                for row in rows:
+                    require(row.get("libraryId", lib) == lib)
+                    name = row["name"]
+                    item = series_dto(row)
+                    by_name.setdefault(name, []).append(item)
+                    match = re.match(r"^JM([0-9]+)-", name, re.I)
+                    if match:
+                        by_id.setdefault(match[1], []).append(item)
+                page += 1
+                if (
+                    not rows
+                    or data.get("last")
+                    or page * data.get("size", 200) >= data["totalElements"]
+                ):
+                    break
+        result = (by_id, by_name)
+        indexes[root] = (version, time.monotonic() + 120, result)
+        return result
+
+
+def destination(series):
+    """Return only a verified path relative to an allowed library, never a host path."""
+    for root, config in C["roots"].items():
+        if not config.get("id") or config["id"] != series.get("libraryId"):
+            continue
+        try:
+            remote = Path(series["url"])
+            require(remote.name == series["name"])
+            # Bind mounts can have different parent names in Komga and Bridge.
+            session, base = komga()
+            with session:
+                res = session.get(
+                    f"{base}/api/v1/libraries/{config['id']}",
+                    timeout=8,
+                    allow_redirects=False,
+                )
+                require(res.status_code == 200)
+                relative = remote.relative_to(res.json()["root"]).as_posix()
+            dest = dict(root=root, path=relative, label=config["name"])
+            require(target(dest).is_dir())
+            return dest
+        except (ValueError, KeyError, OSError, TypeError):
+            return None
+    return None
 
 
 def series_dto(s, detail=False):
@@ -280,6 +376,8 @@ def series_dto(s, detail=False):
         )
     }
     if detail:
+        if dest := destination(s):
+            out["destination"] = dest
         md = s.get("metadata")
         out["metadata"] = (
             {k: md.get(k) for k in ("title", "summary", "authors")}
@@ -302,7 +400,7 @@ def book_dto(b):
         )
     else:
         progress = None
-    return dict(
+    out = dict(
         id=b.get("id"),
         name=b.get("name"),
         number=b.get("number"),
@@ -315,6 +413,9 @@ def book_dto(b):
         ),
         readProgress=progress,
     )
+    if isinstance(b.get("metadata"), dict) and b["metadata"].get("number") is not None:
+        out["sourceNumber"] = b["metadata"]["number"]
+    return out
 
 
 def komga_image(path):
@@ -422,12 +523,36 @@ def route(path, b):
         return {"hash": hashlib.sha256(b).hexdigest()}
     if path == "/libraries":
         return {
+            "serverId": SERVER_ID,
+            "jmIndex": True,
             "roots": {
                 k: v["name"]
                 for k, v in C["roots"].items()
                 if (BASE / component(k)).is_dir() and not (BASE / k).is_symlink()
-            }
+            },
         }
+    if path == "/library/jm-index":
+        root = json.loads(b)["root"]
+        by_id, _ = library_index(root)
+        return {n: items[0]["id"] for n, items in by_id.items() if len(items) == 1}
+    if path == "/library/locate":
+        m = json.loads(b)
+        root = m["root"]
+        require(target(m).is_dir())
+        _, by_name = library_index(root)
+        for item in by_name.get(Path(m["path"]).name, []):
+            session, base = komga()
+            with session:
+                result = session.get(
+                    f"{base}/api/v1/series/{item['id']}",
+                    timeout=10,
+                    allow_redirects=False,
+                )
+                if result.status_code == 200:
+                    dest = destination(result.json())
+                    if dest and dest["root"] == root and dest["path"] == m["path"]:
+                        return {"id": item["id"]}
+        return {"id": None}
     if path == "/library/series":
         m = json.loads(b)
         require(isinstance(m, dict))
@@ -439,13 +564,22 @@ def route(path, b):
         size = m.get("size", 24)
         require(type(page) is int and page >= 0)
         require(type(size) is int and 1 <= size <= 60)
-        params = dict(
-            library_id=lib_id, page=page, size=size, sort="created,desc"
-        )
+        params = dict(library_id=lib_id, page=page, size=size, sort="created,desc")
         search = m.get("search")
         if isinstance(search, str):
             search = search.strip()
             if search:
+                match = re.fullmatch(r"(JM)?([0-9]{1,12})-?", search, re.I)
+                if match:
+                    rows = library_index(root)[0].get(match[2], [])
+                    if rows or match[1]:
+                        start = page * size
+                        return dict(
+                            content=rows[start : start + size],
+                            totalElements=len(rows),
+                            page=page,
+                            size=size,
+                        )
                 params["search"] = search[:100]
         s, base = komga()
         res = s.get(
@@ -491,14 +625,10 @@ def route(path, b):
             "series": series_dto(series, True),
             "books": [book_dto(x) for x in books],
         }
-    match = re.fullmatch(
-        r"/library/series/([A-Za-z0-9_-]{1,64})/thumbnail", path
-    )
+    match = re.fullmatch(r"/library/series/([A-Za-z0-9_-]{1,64})/thumbnail", path)
     if match:
         return komga_image(f"/api/v1/series/{match.group(1)}/thumbnail")
-    match = re.fullmatch(
-        r"/library/books/([A-Za-z0-9_-]{1,64})/thumbnail", path
-    )
+    match = re.fullmatch(r"/library/books/([A-Za-z0-9_-]{1,64})/thumbnail", path)
     if match:
         return komga_image(f"/api/v1/books/{match.group(1)}/thumbnail")
     match = re.fullmatch(
@@ -509,9 +639,7 @@ def route(path, b):
         number = int(number)
         require(1 <= number <= 99999)
         return komga_image(f"/api/v1/books/{book_id}/pages/{number}")
-    match = re.fullmatch(
-        r"/library/progress/([A-Za-z0-9_-]{1,64})", path
-    )
+    match = re.fullmatch(r"/library/progress/([A-Za-z0-9_-]{1,64})", path)
     if match:
         m = json.loads(b)
         require(isinstance(m, dict))
@@ -602,8 +730,11 @@ class Handler(BaseHTTPRequestHandler):
             require(0 <= n <= (MAX if self.path.startswith("/page/") else 8 * 1024**2))
             body = self.rfile.read(n)
             require(len(body) == n)
-            with lock:
+            if self.path.startswith("/library/"):
                 data = route(self.path, body)
+            else:
+                with lock:
+                    data = route(self.path, body)
             code = 200
         except Exception as e:
             logging.warning("Request failed: %s", type(e).__name__)

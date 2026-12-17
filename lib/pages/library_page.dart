@@ -11,7 +11,8 @@ import 'package:venera/network/nas_library.dart';
 import 'package:venera/pages/reader/reader.dart';
 
 class LibraryPage extends StatefulWidget {
-  const LibraryPage({super.key});
+  const LibraryPage({super.key, this.embedded = false});
+  final bool embedded;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -37,12 +38,32 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   void initState() {
     super.initState();
+    _connected = Nas.current;
+    Nas.changed.addListener(_connectionChanged);
     _scroll.addListener(_onScroll);
     _init();
   }
 
+  Object? _connected;
+  void _connectionChanged() {
+    if (_connected == Nas.current || !mounted) return;
+    _connected = Nas.current;
+    ++_generation;
+    _search.clear();
+    setState(() {
+      _initializing = true;
+      _error = null;
+      _roots = {};
+      _root = null;
+      _items.clear();
+      _total = 0;
+    });
+    unawaited(_init());
+  }
+
   @override
   void dispose() {
+    Nas.changed.removeListener(_connectionChanged);
     _debounce?.cancel();
     _search.dispose();
     _scroll.dispose();
@@ -65,8 +86,10 @@ class _LibraryPageState extends State<LibraryPage> {
     }
     try {
       final roots = await server.libraries();
-      if (!mounted) return;
-      final saved = appdata.implicitData['nasLibraryRoot'];
+      if (!mounted || server != Nas.current) return;
+      final saved =
+          appdata.implicitData['nasLibraryRoot'] ??
+          appdata.implicitData['nasRoot'];
       setState(() {
         _roots = roots;
         _root = roots.containsKey(saved) ? saved : roots.keys.firstOrNull;
@@ -170,36 +193,28 @@ class _LibraryPageState extends State<LibraryPage> {
 
   Future<void> _openSettings() async {
     await Nas.configure();
-    if (!mounted) return;
-    setState(() {
-      _initializing = true;
-      _error = null;
-      _roots = {};
-      _root = null;
-      _items.clear();
-      _total = 0;
-    });
-    await _init();
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('漫画库'),
-        actions: [
-          IconButton(
-            tooltip: '刷新',
-            onPressed: _root == null || _loading ? null : _reload,
-            icon: const Icon(Icons.refresh),
-          ),
-          IconButton(
-            tooltip: '服务器设置',
-            onPressed: _openSettings,
-            icon: const Icon(Icons.tune),
-          ),
-        ],
-      ),
+      appBar: widget.embedded
+          ? null
+          : AppBar(
+              title: const Text('漫画库'),
+              actions: [
+                IconButton(
+                  tooltip: '刷新',
+                  onPressed: _root == null || _loading ? null : _reload,
+                  icon: const Icon(Icons.refresh),
+                ),
+                IconButton(
+                  tooltip: '服务器设置',
+                  onPressed: _openSettings,
+                  icon: const Icon(Icons.tune),
+                ),
+              ],
+            ),
       body: _initializing
           ? const Center(child: CircularProgressIndicator())
           : _buildBody(context),
@@ -223,25 +238,43 @@ class _LibraryPageState extends State<LibraryPage> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-          child: TextField(
-            controller: _search,
-            onChanged: _onSearchChanged,
-            textInputAction: TextInputAction.search,
-            decoration: InputDecoration(
-              isDense: true,
-              hintText: '搜索漫画',
-              prefixIcon: const Icon(Icons.search, size: 20),
-              suffixIcon: _search.text.isEmpty
-                  ? null
-                  : IconButton(
-                      icon: const Icon(Icons.clear, size: 18),
-                      onPressed: () {
-                        _search.clear();
-                        _onSearchChanged('');
-                      },
-                    ),
-              border: const OutlineInputBorder(),
-            ),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _search,
+                  onChanged: _onSearchChanged,
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: '搜索标题或 JM 编号',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: _search.text.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.clear, size: 18),
+                            onPressed: () {
+                              _search.clear();
+                              _onSearchChanged('');
+                            },
+                          ),
+                    border: const OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              if (widget.embedded) ...[
+                IconButton(
+                  tooltip: '刷新',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: _loading ? null : _reload,
+                ),
+                IconButton(
+                  tooltip: '服务器设置',
+                  icon: const Icon(Icons.tune),
+                  onPressed: _openSettings,
+                ),
+              ],
+            ],
           ),
         ),
         if (_roots.length > 1)
@@ -486,13 +519,18 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     final index = _books.indexWhere((b) => b.id == book.id);
     final ep = (index < 0 ? 0 : index) + 1;
     final initialPage = book.hasProgress ? book.resumePage : 1;
-    final entry = NasLibrary.historyFor(series, ep: ep, page: initialPage);
+    final entry = NasLibrary.historyFor(
+      series,
+      ep: historyChapter(_books, ep),
+      page: initialPage,
+    );
     await context.to(
       () => Reader(
         type: ComicType.nasLibrary,
         cid: series.id,
         name: series.name,
         chapters: NasLibrary.chaptersOf(_books),
+        libraryBooks: List.unmodifiable(_books),
         history: entry,
         initialChapter: ep,
         initialPage: initialPage,

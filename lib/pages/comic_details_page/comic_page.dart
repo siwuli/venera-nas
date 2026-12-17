@@ -85,35 +85,91 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   String? _librarySeriesId;
 
   List<LibraryBook>? _libraryBooks;
+  NasPath? _originalPath;
+  bool _checkingLibrary = true;
+  int _lookup = 0;
+  bool _lookupFailed = false;
+  bool _filling = false;
 
-  Future<void> _loadLibraryBooks(String seriesId) async {
-    final detail = await NasLibrary.ensureSeries(seriesId);
-    if (!mounted || seriesId != _librarySeriesId) return;
-    if (detail != null) {
-      setState(() {
-        _libraryBooks = detail.books;
-      });
+  NasPath? _verifiedPath(LibrarySeries series) {
+    final dest = series.destination;
+    if (dest != null) {
+      final parts = dest['path']?.split('/');
+      if (parts == null ||
+          parts.isEmpty ||
+          parts.last != series.name ||
+          parts.any(
+            (s) => s.isEmpty || s.startsWith('.') || s.contains('\\'),
+          ) ||
+          dest['root'] == null)
+        return null;
+      return NasPath(
+        dest['root']!,
+        parts.take(parts.length - 1).join('/'),
+        parts.last,
+        '',
+        dest['label'] ?? '',
+      );
+    }
+    final saved = Nas.destinationFor(widget.sourceKey, widget.id);
+    return saved?.series == series.name ? saved : null;
+  }
+
+  Future<void> _fillMissing() async {
+    if (_filling || _librarySeriesId == null) return;
+    setState(() => _filling = true);
+    try {
+      // Never enqueue a batch based on a cached or incomplete book list.
+      if (!await _resolveLibraryCopy(live: true) || !mounted) return;
+      if (_libraryBooks == null || _missingChapterCount == 0) return;
+      download(fill: true, destination: _originalPath);
+    } finally {
+      if (mounted) setState(() => _filling = false);
     }
   }
 
-  Future<void> _resolveLibraryCopy({bool force = false}) async {
-    if (!force && _librarySeriesId != null) {
-      await _loadLibraryBooks(_librarySeriesId!);
-      return;
-    }
-    final seriesId = await NasLibrary.findSeriesForSource(
-      sourceKey: widget.sourceKey,
-      id: widget.id,
-    );
-    if (!mounted) return;
-    if (seriesId != _librarySeriesId) {
+  Future<bool> _resolveLibraryCopy({
+    bool force = false,
+    bool live = false,
+  }) async {
+    final serial = ++_lookup;
+    final server = Nas.current;
+    try {
+      final seriesId = !force && _librarySeriesId != null
+          ? _librarySeriesId
+          : await NasLibrary.findSeriesForSource(
+              sourceKey: widget.sourceKey,
+              id: widget.id,
+              refresh: force,
+              reportErrors: true,
+            );
+      if (!mounted || serial != _lookup || server != Nas.current) return false;
+      final detail = seriesId == null
+          ? null
+          : live || force
+          ? await server?.seriesDetail(seriesId)
+          : await NasLibrary.ensureSeries(seriesId);
+      if (!mounted || serial != _lookup || server != Nas.current) return false;
+      if ((live || force) && detail != null)
+        NasLibrary.cacheSeries(detail.series, detail.books);
       setState(() {
         _librarySeriesId = seriesId;
-        _libraryBooks = null;
+        _libraryBooks = detail?.books;
+        _originalPath = detail == null ? null : _verifiedPath(detail.series);
+        _checkingLibrary = false;
+        _lookupFailed = seriesId != null && detail == null;
       });
-    }
-    if (seriesId != null) {
-      await _loadLibraryBooks(seriesId);
+      return detail != null;
+    } catch (_) {
+      if (mounted && serial == _lookup && server == Nas.current) {
+        setState(() {
+          _checkingLibrary = false;
+          _lookupFailed = true;
+          _libraryBooks = null;
+          _originalPath = null;
+        });
+      }
+      return false;
     }
   }
 
@@ -123,11 +179,12 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     final chapters = comic.chapters;
     final count = chapters?.length ?? 1;
     final result = <int>{};
-    for (var i = 1; i <= count; i++) {
-      if (NasLibrary.bookForChapter(books, i, chapters) != null) {
-        result.add(i - 1);
-      }
+    final ambiguous = <int>{};
+    for (final book in books) {
+      final i = book.number - 1;
+      if (i >= 0 && i < count && !result.add(i)) ambiguous.add(i);
     }
+    result.removeAll(ambiguous);
     return result;
   }
 
@@ -136,12 +193,67 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     return count - _downloadedChapterIndexes.length;
   }
 
-  bool get _libraryFullyDownloaded {
-    if (_librarySeriesId == null) return false;
-    // While the library detail is still loading, assume up to date to avoid
-    // flashing a download button on an already downloaded series.
-    if (_libraryBooks == null) return true;
-    return _missingChapterCount <= 0;
+  Widget _libraryStatus(bool complete, bool partial, int missing) {
+    final colors = context.colorScheme;
+    final total = comic.chapters?.length ?? 1;
+    final busy = LocalManager().isDownloading(comic.id, comic.comicType);
+    final unknown = _lookupFailed;
+    final color = complete
+        ? colors.primary
+        : partial
+        ? colors.tertiary
+        : colors.onSurfaceVariant;
+    final text = busy
+        ? '下载中'
+        : _checkingLibrary || _filling
+        ? '正在检查漫画库'
+        : unknown
+        ? '暂时无法核对章节'
+        : complete
+        ? '已入库'
+        : partial
+        ? '有新章节'
+        : '未下载';
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            complete
+                ? Icons.cloud_done_outlined
+                : partial
+                ? Icons.library_add_outlined
+                : Icons.cloud_outlined,
+            size: 19,
+            color: color,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(color: color, fontWeight: FontWeight.w600),
+            ),
+          ),
+          if (!busy && !_checkingLibrary && (complete || partial))
+            Text(
+              '${total - missing} / $total 章',
+              style: Theme.of(context).textTheme.labelMedium,
+            ),
+          if (unknown || partial || complete)
+            IconButton(
+              tooltip: '重新检查漫画库',
+              visualDensity: VisualDensity.compact,
+              onPressed: () => _resolveLibraryCopy(force: true),
+              icon: const Icon(Icons.refresh, size: 18),
+            ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -177,17 +289,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     final entry =
         HistoryManager().find(identity.id, identity.type) ??
         NasLibrary.historyFor(series);
-    var initialChapter = 1;
-    if (entry.ep >= 1) {
-      final byNumber = books.indexWhere((b) => b.number == entry.ep);
-      if (byNumber >= 0) {
-        initialChapter = byNumber + 1;
-      } else if (entry.ep <= books.length) {
-        initialChapter = entry.ep;
-      }
-    }
-    final book = books[initialChapter - 1];
-    final initialPage = entry.page > 0 ? entry.page : book.resumePage;
+    final resume = resumeChapter(books, entry.ep, entry.page);
     await context.to(
       () => Reader(
         type: ComicType.nasLibrary,
@@ -195,8 +297,9 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
         name: entry.title.isNotEmpty ? entry.title : series.name,
         chapters: NasLibrary.chaptersOf(books),
         history: entry,
-        initialChapter: initialChapter,
-        initialPage: initialPage,
+        libraryBooks: books,
+        initialChapter: resume.position,
+        initialPage: resume.page,
         author: series.authors,
         tags: const [],
       ),
@@ -239,7 +342,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     if (libraryId != null) {
       action = FilledButton.tonal(
         onPressed: _openLibraryCopy,
-        child: Text("Read".tl),
+        child: Text(_libraryBooks == null ? '打开漫画库' : '已入库 · 阅读'),
       );
     } else if (localDownloaded) {
       action = FilledButton.tonal(
@@ -268,11 +371,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       widget.sourceKey,
       widget.id,
     );
-    if (_librarySeriesId != null) {
-      unawaited(_loadLibraryBooks(_librarySeriesId!));
-    } else {
-      unawaited(_resolveLibraryCopy());
-    }
+    unawaited(_resolveLibraryCopy());
     Nas.changed.addListener(_onNasChanged);
   }
 
@@ -437,7 +536,6 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     if (comic.chapters == null) {
       isDownloaded = LocalManager().isDownloaded(comic.id, comic.comicType, 0);
     }
-    unawaited(_resolveLibraryCopy());
   }
 
   Iterable<Widget> buildTitle() sync* {
@@ -520,12 +618,19 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   Widget buildActions() {
     bool isMobile = context.width < changePoint;
     bool hasHistory = history != null && (history!.ep > 1 || history!.page > 1);
-    bool hasLibrarySeries = _librarySeriesId != null;
-    bool hideDownload = isDownloaded || _libraryFullyDownloaded;
-    int missingChapters = hasLibrarySeries ? _missingChapterCount : 0;
+    final missingChapters = _missingChapterCount;
+    final complete = _libraryBooks != null && missingChapters == 0;
+    final partial = _libraryBooks != null && missingChapters > 0;
+    final hideDownload = isDownloaded || complete;
+    final downloadLabel = _filling
+        ? '正在核对'
+        : partial
+        ? '补齐 $missingChapters 章'
+        : '下载到服务器';
     return SliverLazyToBoxAdapter(
       child: Column(
         children: [
+          _libraryStatus(complete, partial, missingChapters),
           ListView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -547,8 +652,8 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
               if (!isMobile && !hideDownload)
                 _ActionButton(
                   icon: const Icon(Icons.download),
-                  text: hasLibrarySeries ? '下载新章节' : 'Download'.tl,
-                  onPressed: download,
+                  text: downloadLabel,
+                  onPressed: partial ? _fillMissing : download,
                   iconColor: context.useTextColor(Colors.cyan),
                 ),
               if (data!.isLiked != null)
@@ -589,18 +694,31 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
               ),
             ],
           ).fixHeight(48),
+          if (partial)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _originalPath?.display ?? '补齐时请选择原目录',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                  TextButton(onPressed: download, child: const Text('选章节和目录')),
+                ],
+              ),
+            ),
           if (isMobile)
             Row(
               children: [
                 if (!hideDownload) ...[
                   Expanded(
                     child: FilledButton.tonal(
-                      onPressed: download,
-                      child: Text(
-                        hasLibrarySeries
-                            ? '下载新章节${missingChapters > 0 ? ' ($missingChapters)' : ''}'
-                            : '下载到服务器',
-                      ),
+                      onPressed: partial ? _fillMissing : download,
+                      child: Text(downloadLabel),
                     ),
                   ),
                   const SizedBox(width: 16),

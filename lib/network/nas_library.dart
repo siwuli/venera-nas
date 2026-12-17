@@ -40,7 +40,7 @@ class NasLibrary {
     return match == null ? null : Uri.decodeComponent(match.group(1)!);
   }
 
-  /// Map a library folder such as `JM1445889-...` back to the online source
+  /// Map a library folder such as `JM123456-...` back to the online source
   /// identity so reading the library copy and the source share one history
   /// record instead of creating two.
   static ({String sourceKey, String id})? originOfName(String name) {
@@ -145,15 +145,19 @@ class NasLibrary {
   }
 
   /// Look up a library series for an online source comic. JM folder names
-  /// contain the album ID, so `JM1445889-...` can be found from a `jm:1445889`
+  /// contain the album ID, so `JM123456-...` can be found from a `jm:123456`
   /// detail page even if the library page has never been opened.
   static Future<String?> findSeriesForSource({
     required String sourceKey,
     required String id,
+    bool refresh = false,
+    bool reportErrors = false,
   }) async {
+    var failed = false;
     final cached = seriesIdForSource(sourceKey, id);
-    if (cached != null) return cached;
-    if (sourceKey != 'jm') return null;
+    if (!refresh && cached != null) return cached;
+    final dest = Nas.destinationFor(sourceKey, id);
+    if (sourceKey != 'jm' && dest == null) return null;
     final server = Nas.current;
     if (server == null) return null;
     final keyword = 'JM$id-';
@@ -165,8 +169,39 @@ class NasLibrary {
         final saved =
             appdata.implicitData['nasLibraryRoot'] ??
             appdata.implicitData['nasRoot'];
+        if (reportErrors) rethrow;
         if (saved is! String || saved.isEmpty) return null;
         roots = {saved: ''};
+      }
+      if (dest != null && roots.containsKey(dest.root)) {
+        try {
+          String? found;
+          if (server.indexed) {
+            found = await server.locate(dest.root, dest.relative);
+          } else {
+            final names = await server.listSeries(
+              dest.root,
+              search: dest.series,
+            );
+            final matches = names.items.where((s) => s.name == dest.series);
+            if (matches.length == 1) found = matches.first.id;
+          }
+          if (found != null && Nas.current == server) {
+            final map = Map<String, dynamic>.from(
+              appdata.implicitData[_indexKey] ?? {},
+            );
+            map[_originIndexKey(sourceKey, id)] = found;
+            appdata.implicitData[_indexKey] = map;
+            appdata.writeImplicitData();
+            return found;
+          }
+        } catch (_) {
+          failed = true;
+        }
+      }
+      if (sourceKey != 'jm') {
+        if (failed && reportErrors) throw '无法确认下载位置';
+        return null;
       }
       final saved =
           appdata.implicitData['nasLibraryRoot'] ??
@@ -189,13 +224,19 @@ class NasLibrary {
             if (origin != null &&
                 origin.sourceKey == sourceKey &&
                 origin.id == id) {
+              if (server != Nas.current) return null;
               indexSeries([item]);
               return item.id;
             }
           }
-        } catch (_) {}
+        } catch (_) {
+          failed = true;
+        }
       }
-    } catch (_) {}
+    } catch (_) {
+      failed = true;
+    }
+    if (failed && reportErrors) throw '漫画库暂时不可用';
     return null;
   }
 
@@ -217,13 +258,29 @@ class NasLibrary {
     _indexing = true;
     try {
       final roots = await server.libraries();
-      for (final root in roots.keys) {
-        for (var page = 0; page < 20; page++) {
-          final res = await server.listSeries(root, page: page, size: 60);
-          indexSeries(res.items);
-          if (res.items.length < 60 || (page + 1) * 60 >= res.total) break;
+      final matched = <String, String>{};
+      if (server.indexed) {
+        for (final root in roots.keys) {
+          final items = await server.jmIndex(root);
+          for (final pair in items.entries) {
+            matched.putIfAbsent('jm:' + pair.key, () => pair.value);
+          }
         }
-      }
+        if (server != Nas.current) return;
+        final index = Map<String, dynamic>.from(
+          appdata.implicitData[_indexKey] ?? {},
+        );
+        index.removeWhere((k, v) => k.startsWith('jm:'));
+        appdata.implicitData[_indexKey] = index..addAll(matched);
+      } else
+        for (final root in roots.keys) {
+          for (var page = 0; ; page++) {
+            final res = await server.listSeries(root, page: page, size: 60);
+            if (server != Nas.current) return;
+            indexSeries(res.items);
+            if (res.items.length < 60 || (page + 1) * 60 >= res.total) break;
+          }
+        }
       appdata.implicitData[_indexAtKey] = DateTime.now().millisecondsSinceEpoch;
       appdata.writeImplicitData();
       migrateHistories();
@@ -242,6 +299,7 @@ class NasLibrary {
     if (server != null) {
       try {
         final detail = await server.seriesDetail(seriesId);
+        if (server != Nas.current) return null;
         cacheSeries(detail.series, detail.books);
         return detail;
       } catch (_) {}
@@ -252,27 +310,8 @@ class NasLibrary {
   /// Find the library book corresponding to a chapter of an online source
   /// comic. Downloads record `number = chapterIndex + 1` in ComicInfo.xml, so
   /// book numbers stay aligned even when only some chapters were downloaded.
-  static LibraryBook? bookForChapter(
-    List<LibraryBook> books,
-    int chapter, [
-    ComicChapters? chapters,
-  ]) {
-    if (books.isEmpty || chapter < 1) return null;
-    for (final book in books) {
-      if (book.number == chapter) return book;
-    }
-    final chapterId = chapters?.ids.elementAtOrNull(chapter - 1);
-    if (chapterId != null) {
-      for (final book in books) {
-        if (book.name == chapterId || book.nameLabel == chapterId) return book;
-      }
-    }
-    if (books.every((book) => book.number <= 0) && chapter <= books.length) {
-      return books[chapter - 1];
-    }
-    if (books.length == 1 && chapter == 1) return books.first;
-    return null;
-  }
+  static LibraryBook? bookForChapter(List<LibraryBook> books, int chapter) =>
+      chapterBook(books, chapter);
 
   /// Resolve the downloaded library book for a chapter while reading an
   /// online source comic. Returns null when no library copy exists for it, in
@@ -288,7 +327,7 @@ class NasLibrary {
     if (seriesId == null) return null;
     final detail = await ensureSeries(seriesId);
     if (detail == null) return null;
-    return bookForChapter(detail.books, chapter, chapters);
+    return bookForChapter(detail.books, chapter);
   }
 
   static ComicChapters chaptersOf(List<LibraryBook> books) =>
@@ -315,7 +354,7 @@ class NasLibrary {
   }
 
   /// Identity (id + type) of the history record shared by a library series
-  /// and its online source. `JM1445889-...` maps to the `jm` record 1445889,
+  /// and its online source. `JM123456-...` maps to the `jm` record 123456,
   /// so the same comic never produces two history entries.
   static ({String id, ComicType type}) historyIdentityOf(LibrarySeries series) {
     final origin = originOfName(series.name);
@@ -382,7 +421,10 @@ class NasLibrary {
             'ep': entry.ep,
             'page': entry.page,
             'id': origin.id,
-            'readEpisode': entry.readEpisode.toList(),
+            'readEpisode': {
+              ...?existing?.readEpisode,
+              ...entry.readEpisode,
+            }.toList(),
             'max_page': entry.maxPage,
           });
           merged.group = entry.group;

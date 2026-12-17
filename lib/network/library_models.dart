@@ -11,6 +11,7 @@ class LibrarySeries {
   final String lastModified;
   final String authors;
   final String summary;
+  final Map<String, String>? destination;
 
   const LibrarySeries({
     required this.id,
@@ -23,6 +24,7 @@ class LibrarySeries {
     required this.lastModified,
     required this.authors,
     required this.summary,
+    this.destination,
   });
 
   factory LibrarySeries.fromJson(Map<String, dynamic> j) {
@@ -44,6 +46,9 @@ class LibrarySeries {
                 .where((e) => e.isNotEmpty)
                 .join(' / ')
           : '${authors ?? ''}'.trim(),
+      destination: j['destination'] is Map
+          ? Map<String, String>.from(j['destination'])
+          : null,
       summary: '${m['summary'] ?? ''}'.trim(),
     );
   }
@@ -84,7 +89,7 @@ class LibraryBook {
     return LibraryBook(
       id: '${j['id'] ?? ''}',
       name: '${j['name'] ?? ''}'.trim(),
-      number: _toInt(j['number']),
+      number: sourceChapterNumber(j),
       pages: _toInt(m['pagesCount']),
       page: p['page'] is num ? (p['page'] as num).toInt() : null,
       completed: p['completed'] == true,
@@ -117,3 +122,53 @@ class LibraryBook {
     return '';
   }
 }
+
+// Komga's top-level number can simply be a position in a partial series.
+// Only the ordinal formats written by the downloaders take precedence.
+int sourceChapterNumber(Map<String, dynamic> book) {
+  final file = RegExp(
+    r'^([0-9]{1,8})(?:\.cbz| .+ \[[a-f0-9]{16}\](?:\.cbz)?)?$',
+    caseSensitive: false,
+  ).firstMatch((book['name'] ?? '').toString());
+  final meta = book['metadata'];
+  final explicit =
+      book['sourceNumber'] ?? (meta is Map ? meta['number'] : null);
+  return _toInt(file?.group(1) ?? explicit ?? book['number']);
+}
+
+LibraryBook? chapterBook(List<LibraryBook> books, int number) {
+  if (number <= 0) return null;
+  LibraryBook? match;
+  for (final book in books) {
+    if (book.number != number) continue;
+    if (match != null) return null;
+    match = book;
+  }
+  return match;
+}
+
+// Reader indices are dense and one-based. Source history may have gaps.
+int historyChapter(List<LibraryBook> books, int position) {
+  if (position < 1) return 1;
+  final book = books.elementAtOrNull(position - 1);
+  return book != null && book.number > 0 ? book.number : position;
+}
+
+({int position, int page}) resumeChapter(
+  List<LibraryBook> books,
+  int episode,
+  int page,
+) {
+  final found = chapterBook(books, episode);
+  if (found == null)
+    return (position: 1, page: books.firstOrNull?.resumePage ?? 1);
+  return (
+    position: books.indexOf(found) + 1,
+    page: page > 0 ? page : found.resumePage,
+  );
+}
+
+List<String> missingChapterIds(Iterable<String> ids, Set<int> present) => [
+  for (final (i, id) in ids.indexed)
+    if (!present.contains(i)) id,
+];

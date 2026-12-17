@@ -7,6 +7,18 @@ import 'library_models.dart';
 
 class LibraryConnection {
   final Map<String, String> data;
+  bool indexed = false;
+  void Function()? onIdentityResolved;
+  String get identity => this['serverId'];
+
+  bool sameStorage(LibraryConnection other) {
+    if (bridge != other.bridge) return false;
+    if (identity.isNotEmpty && other.identity.isNotEmpty) {
+      return identity == other.identity;
+    }
+    return url == other.url && dav == other.dav;
+  }
+
   LibraryConnection(this.data);
   String operator [](String k) => data[k] ?? '';
   bool get bridge => this['mode'] != 'komga';
@@ -132,15 +144,40 @@ class LibraryConnection {
   }
 
   Future<Map<String, String>> libraries() async {
-    if (bridge)
-      return Map<String, String>.from(
-        (await json('POST', '/libraries'))['roots'],
-      );
+    if (bridge) {
+      final reply = await json('POST', '/libraries');
+      final id = reply['serverId'];
+      if (id is String && id.isNotEmpty) data['serverId'] = 'bridge:$id';
+      indexed = reply['jmIndex'] == true;
+      if (identity.isNotEmpty) onIdentityResolved?.call();
+      return Map<String, String>.from(reply['roots']);
+    }
     final list = await json('GET', '/api/v1/libraries') as List;
-    return {
+    final roots = {
       for (final entry in list)
         entry['id'].toString(): entry['name'].toString(),
     };
+    // Direct Komga does not advertise an instance ID.
+    final keys = roots.keys.toList()..sort();
+    data['serverId'] =
+        'komga:' +
+        sha256.convert(utf8.encode(jsonEncode([keys, dav]))).toString();
+    onIdentityResolved?.call();
+    return roots;
+  }
+
+  Future<Map<String, String>> jmIndex(String root) async =>
+      Map<String, String>.from(
+        await json('POST', '/library/jm-index', {'root': root}),
+      );
+
+  Future<String?> locate(String root, String path) async {
+    if (!indexed) return null;
+    return (await json('POST', '/library/locate', {
+          'root': root,
+          'path': path,
+        }))['id']
+        as String?;
   }
 
   Future<void> checkDav() async {
@@ -202,7 +239,7 @@ class LibraryConnection {
 
   /// Komga's text search only covers metadata, not folder names. When a search
   /// returns nothing, fall back to matching the displayed series names (for
-  /// example "JM1445889").
+  /// example "JM123456").
   Future<({List<LibrarySeries> items, int total})?> _searchNames(
     String root,
     String keyword,
@@ -212,7 +249,7 @@ class LibraryConnection {
     const chunk = 60;
     final needle = keyword.toLowerCase();
     final matched = <LibrarySeries>[];
-    for (var p = 0; p < 10; p++) {
+    for (var p = 0; ; p++) {
       final res = await _fetchSeries(root, page: p, size: chunk, search: '');
       for (final item in res.items) {
         if (item.name.toLowerCase().contains(needle)) matched.add(item);
@@ -241,7 +278,14 @@ class LibraryConnection {
       size: size,
       search: keyword,
     );
-    if (keyword.isEmpty || result.total > 0) return result;
+    if (keyword.isEmpty ||
+        result.total > 0 ||
+        (indexed &&
+            RegExp(
+              r'^JM[0-9]{1,12}-?$',
+              caseSensitive: false,
+            ).hasMatch(keyword)))
+      return result;
     try {
       final fallback = await _searchNames(root, keyword, page, size);
       if (fallback != null) return fallback;

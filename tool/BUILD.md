@@ -5,7 +5,7 @@
 1. 安装 Flutter 3.41.4，设置 FLUTTER_ROOT，运行 `flutter precache --android` 与 `flutter pub get`。使用 pubspec.lock 锁定的依赖。若改用本地源码目录，确保 Git 依赖与 resolved-ref 一致。
 2. 运行 `./tool/aot.ps1`，从 lib/bootstrap_android.dart 注册 Android 插件并调用 lib/main.dart。脚本使用 SDK 自带的 frontend_server 和 android-arm64-release 的 gen_snapshot。
 3. 从[上游 v1.6.3](https://github.com/venera-app/venera/releases/tag/v1.6.3) 取得 venera-1.6.3-arm64-v8a.apk，保存为 build/original.apk。脚本先校验官方文件的 SHA-256。
-4. 在 build 目录执行 `python ../tool/repack.py`，替换 libapp.so 和二进制清单中的应用 ID、派生权限、Provider 名称及标签，保留原生 MainActivity 类名。
+4. 在 build 目录执行 `python ../tool/repack.py`，替换 libapp.so 和二进制清单中的应用 ID、派生权限、Provider 名称及标签，保留原生 MainActivity 类名。脚本会读取 FLUTTER_ROOT 下对应版本的完整 Material Icons 字体，确保新增图标可用。
 5. 使用 Android Build Tools 34.0.0 和自己的密钥进行对齐、签名与验证。
 
 ```sh

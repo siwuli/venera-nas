@@ -133,13 +133,16 @@ abstract mixin class _ComicPageActions {
 
   void onReadEnd();
 
-  void download() async {
+  void download({bool fill = false, NasPath? destination}) async {
     if (LocalManager().isDownloading(comic.id, comic.comicType)) {
       App.rootContext.showMessage(message: "The comic is downloading".tl);
       return;
     }
     List<String>? chosen;
-    if (comic.chapters != null) {
+    if (fill && comic.chapters != null) {
+      chosen = missingChapterIds(comic.chapters!.ids, downloadedChapterIndexes);
+      if (chosen.isEmpty) return;
+    } else if (comic.chapters != null) {
       List<int>? selected;
       final downloaded = downloadedChapterIndexes.toList()..sort();
       await showSideBar(
@@ -154,7 +157,8 @@ abstract mixin class _ComicPageActions {
       chosen = selected!.map((i) => comic.chapters!.ids.elementAt(i)).toList();
     }
     final folder = Nas.seriesTitle(comicSource, comic.id, comic.title);
-    final path = await Nas.choose(App.rootContext, title: folder);
+    final path =
+        destination ?? await Nas.choose(App.rootContext, title: folder);
     if (path == null ||
         LocalManager().isDownloading(comic.id, comic.comicType)) {
       return;
@@ -169,7 +173,7 @@ abstract mixin class _ComicPageActions {
         selected: chosen,
       ),
     );
-    App.rootContext.showMessage(message: "已加入 服务器 下载队列");
+    App.rootContext.showMessage(message: "已加入服务器下载队列");
     update();
   }
 

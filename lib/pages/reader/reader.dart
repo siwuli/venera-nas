@@ -80,6 +80,7 @@ class Reader extends StatefulWidget {
     this.initialPage,
     this.initialChapter,
     this.initialChapterGroup,
+    this.libraryBooks,
     required this.author,
     required this.tags,
   });
@@ -105,6 +106,7 @@ class Reader extends StatefulWidget {
   /// Starts from 1, invalid values equal to 1
   final int? initialChapterGroup;
 
+  final List<LibraryBook>? libraryBooks;
   final History history;
 
   @override
@@ -364,8 +366,11 @@ class _ReaderState extends State<Reader>
         history!.ep = c;
         history!.group = g + 1;
       } else {
-        history!.readEpisode.add(chapter.toString());
-        history!.ep = chapter;
+        final books = widget.libraryBooks;
+        final ep = books == null ? chapter : historyChapter(books, chapter);
+        history!.readEpisode.add(ep.toString());
+        history!.ep = ep;
+        history!.group = null;
       }
       history!.time = DateTime.now();
       final libraryBookId = type == ComicType.nasLibrary

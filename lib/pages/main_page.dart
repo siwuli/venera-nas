@@ -10,6 +10,9 @@ import '../foundation/app.dart';
 import 'explore_page.dart';
 import 'favorites/favorites_page.dart';
 import 'home_page.dart';
+import 'library_page.dart';
+import 'downloading_page.dart';
+import '../network/nas.dart';
 
 class MainPage extends StatefulWidget {
   const MainPage({super.key});
@@ -46,15 +49,10 @@ class _MainPageState extends State<MainPage> {
 
   final _pages = [
     const HomePage(),
-    const FavoritesPage(
-      key: PageStorageKey('favorites'),
-    ),
-    const ExplorePage(
-      key: PageStorageKey('explore'),
-    ),
-    const CategoriesPage(
-      key: PageStorageKey('categories'),
-    ),
+    const FavoritesPage(key: PageStorageKey('favorites')),
+    const ExplorePage(key: PageStorageKey('explore')),
+    const CategoriesPage(key: PageStorageKey('categories')),
+    const LibraryPage(key: PageStorageKey('library'), embedded: true),
   ];
 
   var index = 0;
@@ -86,6 +84,11 @@ class _MainPageState extends State<MainPage> {
           icon: Icons.category_outlined,
           activeIcon: Icons.category,
         ),
+        PaneItemEntry(
+          label: '漫画库',
+          icon: Icons.auto_stories_outlined,
+          activeIcon: Icons.auto_stories,
+        ),
       ],
       onPageChanged: (i) {
         setState(() {
@@ -93,7 +96,28 @@ class _MainPageState extends State<MainPage> {
         });
       },
       paneActions: [
-        if(index != 0)
+        if (index == 4) ...[
+          PaneActionEntry(
+            icon: Icons.drive_folder_upload_outlined,
+            label: '默认下载位置',
+            onTap: () async {
+              final ctx = _navigatorKey!.currentContext!;
+              if (Nas.current == null) {
+                if (!await Nas.configure() || !ctx.mounted) return;
+              }
+              await Nas.choose(ctx, settings: true);
+            },
+          ),
+          PaneActionEntry(
+            icon: Icons.downloading_outlined,
+            label: '下载队列',
+            onTap: () => showPopUpWidget(
+              _navigatorKey!.currentContext!,
+              const DownloadingPage(fromLibrary: true),
+            ),
+          ),
+        ],
+        if (index != 0 && index != 4)
           PaneActionEntry(
             icon: Icons.search,
             label: "Search".tl,
@@ -107,7 +131,7 @@ class _MainPageState extends State<MainPage> {
           onTap: () {
             to(() => const SettingsPage(), preventDuplicate: true);
           },
-        )
+        ),
       ],
       pageBuilder: (index) {
         return _pages[index];

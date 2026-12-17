@@ -118,7 +118,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       stopRecorder();
       progress = 1;
       LocalManager().completeTask(this);
-      Nas.record(title, dest);
+      Nas.record(title, dest, source.key, id);
       App.rootNavigatorKey.currentContext?.showMessage(
         message: '已保存到 服务器 · ${dest.display}',
       );

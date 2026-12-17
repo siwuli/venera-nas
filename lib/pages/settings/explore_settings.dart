@@ -96,6 +96,7 @@ class _ExploreSettingsState extends State<ExploreSettings> {
             '1': "Favorites Page".tl,
             '2': "Explore Page".tl,
             '3': "Categories Page".tl,
+            '4': "漫画库",
           },
         ).toSliver(),
         SelectSetting(

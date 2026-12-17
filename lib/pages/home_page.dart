@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:venera/network/nas.dart';
 import 'package:venera/network/nas_library.dart';
 import 'package:flutter/material.dart';
 import 'package:sliver_tools/sliver_tools.dart';
@@ -38,7 +37,6 @@ class HomePage extends StatelessWidget {
       slivers: [
         SliverPadding(padding: EdgeInsets.only(top: context.padding.top)),
         const _SearchBar(),
-        const _ServerCard(),
         const _SyncDataWidget(),
         const _History(),
         const _Local(),
@@ -1146,158 +1144,4 @@ class __ChartLineState extends State<_ChartLine>
       ],
     ).fixHeight(28);
   }
-}
-
-class _ServerCard extends StatelessWidget {
-  const _ServerCard();
-  @override
-  Widget build(BuildContext context) => SliverToBoxAdapter(
-    child: ListenableBuilder(
-      listenable: Listenable.merge([LocalManager(), Nas.changed]),
-      builder: (context, _) {
-        final first = LocalManager().downloadingTasks.firstOrNull;
-        final colors = Theme.of(context).colorScheme;
-        final add = Nas.current == null;
-        return Card.filled(
-          color: colors.secondaryContainer,
-          margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      add ? Icons.add_to_drive_outlined : Icons.dns_outlined,
-                      color: colors.onSecondaryContainer,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: InkWell(
-                        onTap: () async {
-                          if (add) {
-                            await Nas.configure();
-                          } else {
-                            await Nas.choose(context, settings: true);
-                          }
-                        },
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              add ? '连接漫画库' : Nas.name,
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                color: colors.onSecondaryContainer,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            Text(
-                              add
-                                  ? '接收服务或 Komga + WebDAV'
-                                  : Nas.saved.isEmpty
-                                  ? '选择默认下载位置'
-                                  : Nas.saved,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: colors.onSecondaryContainer,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: '服务器设置',
-                      onPressed: Nas.configure,
-                      icon: const Icon(Icons.tune),
-                    ),
-                  ],
-                ),
-                if (!add)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8, right: 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: FilledButton.icon(
-                            onPressed: () =>
-                                context.to(() => const LibraryPage()),
-                            icon: const Icon(
-                              Icons.local_library_outlined,
-                              size: 18,
-                            ),
-                            label: const Text('打开漫画库'),
-                            style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: () => showPopUpWidget(
-                              context,
-                              const DownloadingPage(),
-                            ),
-                            icon: Badge.count(
-                              count: LocalManager().downloadingTasks.length,
-                              isLabelVisible: first != null,
-                              child: const Icon(
-                                Icons.download_outlined,
-                                size: 18,
-                              ),
-                            ),
-                            label: const Text('下载队列'),
-                            style: OutlinedButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                if (first != null)
-                  ListenableBuilder(
-                    listenable: first,
-                    builder: (_, _) => InkWell(
-                      onTap: () =>
-                          showPopUpWidget(context, const DownloadingPage()),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(0, 8, 10, 4),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '${first.title} · ${first.message}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: first.isError
-                                    ? colors.error
-                                    : colors.onSecondaryContainer,
-                                fontSize: 13,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            LinearProgressIndicator(
-                              value: first.progress,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    ),
-  );
 }

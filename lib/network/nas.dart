@@ -21,6 +21,22 @@ class Nas {
       current = LibraryConnection(
         Map<String, String>.from(jsonDecode(await _file.readAsString())),
       );
+      final loaded = current!;
+      if (loaded.identity.isEmpty) {
+        // Persist the first verified ID for upgrades even when the user never
+        // opens Settings. A later URL change can happen off the old network.
+        loaded.onIdentityResolved = () {
+          if (current != loaded) return;
+          try {
+            final temp = File(_file.path + '.identity');
+            temp.writeAsStringSync(jsonEncode(loaded.data), flush: true);
+            temp.renameSync(_file.path);
+            loaded.onIdentityResolved = null;
+          } on FileSystemException {
+            // Retry on the next successful connection.
+          }
+        };
+      }
       return;
     }
     // Accept a signed endpoint from the early paired builds, never an unsigned URL.
@@ -47,12 +63,20 @@ class Nas {
   }
 
   static Future<void> save(LibraryConnection server) async {
+    final previous = current;
+    // An older installation may only have a URL. Resolve it once when possible.
+    if (previous != null &&
+        previous.identity.isEmpty &&
+        previous.url != server.url) {
+      try {
+        await previous.libraries().timeout(const Duration(seconds: 5));
+      } catch (_) {}
+    }
+    if (LocalManager().downloadingTasks.isNotEmpty) throw '队列有任务，暂时无法更换连接';
     final tmp = File('${_file.path}.tmp');
     await tmp.writeAsString(jsonEncode(server.data), flush: true);
     await tmp.rename(_file.path);
-    if (current?.url != server.url ||
-        current?.dav != server.dav ||
-        current?.bridge != server.bridge) {
+    if (previous == null || !server.sameStorage(previous)) {
       appdata.implicitData.removeWhere((k, v) => k.startsWith('nas'));
       appdata.writeImplicitData();
     }
@@ -74,7 +98,24 @@ class Nas {
     return Map<String, dynamic>.from(await current!.json('POST', path, body));
   }
 
-  static Future<void> record(String title, NasPath path) async {
+  static NasPath? destinationFor(String source, String id) {
+    final saved = appdata.implicitData['nasDestinations'];
+    if (saved is! Map) return null;
+    final entry = saved['$source:$id'];
+    return entry is Map ? NasPath.fromJson(entry) : null;
+  }
+
+  static Future<void> record(
+    String title,
+    NasPath path,
+    String source,
+    String id,
+  ) async {
+    final paths = Map<String, dynamic>.from(
+      appdata.implicitData['nasDestinations'] ?? {},
+    );
+    paths['$source:$id'] = path.toJson();
+    appdata.implicitData['nasDestinations'] = paths;
     final entries = recent;
     entries.removeWhere(
       (e) => e['title'] == title && e['path'] == path.display,

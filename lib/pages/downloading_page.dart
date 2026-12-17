@@ -10,7 +10,8 @@ import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
 class DownloadingPage extends StatefulWidget {
-  const DownloadingPage({super.key});
+  const DownloadingPage({super.key, this.fromLibrary = false});
+  final bool fromLibrary;
 
   @override
   State<DownloadingPage> createState() => _DownloadingPageState();
@@ -83,13 +84,13 @@ class _DownloadingPageState extends State<DownloadingPage> {
                         subtitle: Text("${e['time']}  ·  ${e['path']}"),
                       ),
                   ],
-                  if (Nas.current != null) ...[
+                  if (Nas.current != null && !widget.fromLibrary) ...[
                     FilledButton.icon(
                       onPressed: () {
                         Navigator.of(context).pop();
                         App.rootContext.to(() => const LibraryPage());
                       },
-                      icon: const Icon(Icons.local_library_outlined),
+                      icon: const Icon(Icons.auto_stories_outlined),
                       label: const Text('打开漫画库'),
                     ),
                     const SizedBox(height: 8),
