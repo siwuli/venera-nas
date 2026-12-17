@@ -1,6 +1,6 @@
 """Venera -> Komga. Python 3.12, python3-requests. The work directory is private."""
 
-import hashlib, hmac, http.client, ipaddress, json, os, re, shutil, socket, ssl
+import base64, hashlib, hmac, http.client, ipaddress, json, os, re, shutil, socket, ssl
 import threading, time, zipfile, queue, logging, secrets, requests
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -70,6 +70,8 @@ def book(m):
     )
     key = fingerprint([m[k] for k in ("root", "path", "source", "id", "ep")])
     d = target(m)
+    if m["source"] == "jm":
+        return key, d / f"{m['number']:02d}.cbz"
     suffix = " [" + key[:16] + "].cbz"
     existing = next(
         (
@@ -108,6 +110,51 @@ def kind(b):
     if b[4:12] in (b"ftypavif", b"ftypavis"):
         return "avif"
     raise ValueError()
+
+
+IMAGE_MIME = {
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "avif": "image/avif",
+}
+
+
+def save_cover(d, series_dir):
+    exts = ("jpg", "png", "webp", "gif")
+    if any(
+        (series_dir / f"{stem}.{ext}").exists()
+        for stem in ("cover", "poster")
+        for ext in exts
+    ):
+        return
+    for candidate in (d / "cover", d / "00000.page"):
+        if not candidate.exists():
+            continue
+        try:
+            data = candidate.read_bytes()
+            ext = kind(data)
+        except (OSError, ValueError):
+            continue
+        if ext not in exts:
+            continue
+        tmp = series_dir / ("." + secrets.token_hex(12) + ".tmp")
+        saved = False
+        try:
+            tmp.write_bytes(data)
+            tmp.chmod(0o644)
+            try:
+                os.link(tmp, series_dir / f"cover.{ext}")
+                saved = True
+            except FileExistsError:
+                saved = True
+        except OSError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+        if saved:
+            return
 
 
 def save_page(d, i, b):
@@ -205,12 +252,87 @@ def scan(root):
         logging.warning("Scan deferred: %s", type(e).__name__)
 
 
+def komga():
+    base = C.get("komga_url")
+    require(isinstance(base, str) and base)
+    s = requests.Session()
+    s.trust_env = False
+    if C.get("api_key"):
+        s.headers["X-API-Key"] = C["api_key"]
+    elif C.get("auth"):
+        s.auth = tuple(C["auth"])
+    return s, base.rstrip("/")
+
+
+def series_dto(s, detail=False):
+    require(isinstance(s, dict))
+    out = {
+        k: s.get(k)
+        for k in (
+            "id",
+            "name",
+            "booksCount",
+            "booksReadCount",
+            "booksUnreadCount",
+            "booksInProgressCount",
+            "created",
+            "lastModified",
+        )
+    }
+    if detail:
+        md = s.get("metadata")
+        out["metadata"] = (
+            {k: md.get(k) for k in ("title", "summary", "authors")}
+            if isinstance(md, dict)
+            else None
+        )
+    return out
+
+
+def book_dto(b):
+    require(isinstance(b, dict))
+    media = b.get("media") if isinstance(b.get("media"), dict) else {}
+    progress = b.get("readProgress")
+    if isinstance(progress, dict):
+        progress = dict(
+            page=int(progress.get("page") or 0),
+            completed=bool(progress.get("completed", False)),
+            readDate=str(progress.get("readDate") or ""),
+            lastModified=str(progress.get("lastModified") or ""),
+        )
+    else:
+        progress = None
+    return dict(
+        id=b.get("id"),
+        name=b.get("name"),
+        number=b.get("number"),
+        created=b.get("created"),
+        lastModified=b.get("lastModified"),
+        media=dict(
+            pagesCount=int(media.get("pagesCount") or 0),
+            mediaType=str(media.get("mediaType") or ""),
+            status=str(media.get("status") or ""),
+        ),
+        readProgress=progress,
+    )
+
+
+def komga_image(path):
+    s, base = komga()
+    res = s.get(base + path, timeout=12, allow_redirects=False)
+    require(res.status_code == 200)
+    data = res.content
+    require(len(data) <= MAX)
+    return data, IMAGE_MIME[kind(data)]
+
+
 def finish(d, m):
     key, out = book(m)
     if out.exists():
         return
     out.parent.mkdir(parents=True, exist_ok=True)
     target(m)
+    save_cover(d, out.parent)
     tmp = out.parent / (".venera-" + secrets.token_hex(12) + ".tmp")
     try:
         with zipfile.ZipFile(tmp, "x", compression=zipfile.ZIP_STORED) as z:
@@ -306,9 +428,116 @@ def route(path, b):
                 if (BASE / component(k)).is_dir() and not (BASE / k).is_symlink()
             }
         }
+    if path == "/library/series":
+        m = json.loads(b)
+        require(isinstance(m, dict))
+        root = m.get("root")
+        require(isinstance(root, str) and root in C["roots"])
+        lib_id = C["roots"][root].get("id")
+        require(isinstance(lib_id, str) and lib_id)
+        page = m.get("page", 0)
+        size = m.get("size", 24)
+        require(type(page) is int and page >= 0)
+        require(type(size) is int and 1 <= size <= 60)
+        params = dict(
+            library_id=lib_id, page=page, size=size, sort="created,desc"
+        )
+        search = m.get("search")
+        if isinstance(search, str):
+            search = search.strip()
+            if search:
+                params["search"] = search[:100]
+        s, base = komga()
+        res = s.get(
+            f"{base}/api/v1/series",
+            params=params,
+            timeout=12,
+            allow_redirects=False,
+        )
+        require(res.status_code == 200)
+        data = res.json()
+        require(isinstance(data, dict))
+        content = data.get("content", [])
+        require(isinstance(content, list))
+        return {
+            "content": [series_dto(x) for x in content],
+            "totalElements": data.get("totalElements", 0),
+            "page": data.get("page", page),
+            "size": data.get("size", size),
+        }
+    match = re.fullmatch(r"/library/series/([A-Za-z0-9_-]{1,64})", path)
+    if match:
+        series_id = match.group(1)
+        s, base = komga()
+        res = s.get(
+            f"{base}/api/v1/series/{series_id}",
+            timeout=12,
+            allow_redirects=False,
+        )
+        require(res.status_code == 200)
+        series = res.json()
+        require(isinstance(series, dict))
+        res = s.get(
+            f"{base}/api/v1/series/{series_id}/books?unpaged=true&sort=number,asc",
+            timeout=12,
+            allow_redirects=False,
+        )
+        require(res.status_code == 200)
+        books = res.json()
+        if isinstance(books, dict):
+            books = books.get("content")
+        require(isinstance(books, list))
+        return {
+            "series": series_dto(series, True),
+            "books": [book_dto(x) for x in books],
+        }
+    match = re.fullmatch(
+        r"/library/series/([A-Za-z0-9_-]{1,64})/thumbnail", path
+    )
+    if match:
+        return komga_image(f"/api/v1/series/{match.group(1)}/thumbnail")
+    match = re.fullmatch(
+        r"/library/books/([A-Za-z0-9_-]{1,64})/thumbnail", path
+    )
+    if match:
+        return komga_image(f"/api/v1/books/{match.group(1)}/thumbnail")
+    match = re.fullmatch(
+        r"/library/books/([A-Za-z0-9_-]{1,64})/pages/([0-9]{1,5})", path
+    )
+    if match:
+        book_id, number = match.groups()
+        number = int(number)
+        require(1 <= number <= 99999)
+        return komga_image(f"/api/v1/books/{book_id}/pages/{number}")
+    match = re.fullmatch(
+        r"/library/progress/([A-Za-z0-9_-]{1,64})", path
+    )
+    if match:
+        m = json.loads(b)
+        require(isinstance(m, dict))
+        payload = {}
+        if "page" in m:
+            page = m["page"]
+            require(type(page) is int and page >= 1)
+            payload["page"] = page
+        if "completed" in m:
+            completed = m["completed"]
+            require(type(completed) is bool)
+            payload["completed"] = completed
+        require(payload)
+        s, base = komga()
+        res = s.patch(
+            f"{base}/api/v1/books/{match.group(1)}/read-progress",
+            json=payload,
+            timeout=12,
+            allow_redirects=False,
+        )
+        require(res.status_code in (200, 204))
+        return {"state": "saved"}
     if path == "/begin":
         m = json.loads(b)
         items = m.pop("items", None)
+        cover = m.pop("cover", None)
         key, out = book(m)
         if out.exists():
             return dict(state="done", key=key)
@@ -320,6 +549,11 @@ def route(path, b):
                 shutil.rmtree(d)
                 d.mkdir(mode=0o700)
         write(d / "meta", json.dumps(m).encode())
+        if cover is not None:
+            require(isinstance(cover, str) and len(cover) <= 8 * 1024**2)
+            data = base64.b64decode(cover, validate=True)
+            kind(data)
+            write(d / "cover", data)
         if not C.get("direct", True):
             items = None
         if items and not (d / "job").exists():
@@ -380,6 +614,14 @@ class Handler(BaseHTTPRequestHandler):
             }
             code = 400 if isinstance(e, (ValueError, KeyError)) else 500
             self.close_connection = True
+        if isinstance(data, tuple):
+            data, mime = data
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         out = json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")

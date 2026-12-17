@@ -241,6 +241,26 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           ({Map<String, dynamic> meta, List<String> pages, String label})
         >{};
     int done = 0;
+    bool coverTried = false;
+    bool coverSent = false;
+    List<int>? coverData;
+    Future<List<int>?> loadCover() async {
+      final url = comic?.cover;
+      if (url == null || url.isEmpty) return null;
+      try {
+        await for (final p in ImageDownloader.loadThumbnail(
+          url,
+          source.key,
+          id,
+        )) {
+          if (p.imageBytes != null && p.imageBytes!.isNotEmpty) {
+            return p.imageBytes;
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
+
     void completed(String key) {
       active.remove(key);
       progress = ++done / wanted.length;
@@ -260,6 +280,11 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       if (result.error || result.data.isEmpty)
         throw '图源未返回图片 · $label，请检查登录或重试';
       final pages = result.data;
+      if (!coverTried) {
+        coverTried = true;
+        coverData = await loadCover();
+        check(run);
+      }
       final meta = <String, dynamic>{
         'source': source.key,
         'id': id,
@@ -281,8 +306,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
             .convert(utf8.encode(jsonEncode([source.key, id, ep])))
             .toString()
             .substring(0, 16);
-        final file =
-            '${(index + 1).toString().padLeft(5, "0")} ${Nas.folder(all[ep]!)} [$tag].cbz';
+        final file = source.key == 'jm'
+            ? '${(index + 1).toString().padLeft(2, "0")}.cbz'
+            : '${(index + 1).toString().padLeft(5, "0")} ${Nas.folder(all[ep]!)} [$tag].cbz';
         final dir = [
           dest.prefix,
           dest.relative,
@@ -313,6 +339,22 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           );
         }
 
+        if (!coverSent && coverData != null) {
+          final type = detectFileType(coverData);
+          final name = switch (type.mime) {
+            'image/jpeg' => 'cover.jpg',
+            'image/png' => 'cover.png',
+            'image/webp' => 'cover.webp',
+            'image/gif' => 'cover.gif',
+            _ => null,
+          };
+          if (name != null) {
+            try {
+              await server.putBook(dir, name, Stream.value(coverData));
+              coverSent = true;
+            } catch (_) {}
+          }
+        }
         await server.putBook(dir, file, cbz(images()));
         check(run);
         completed(tag);
@@ -320,12 +362,20 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       }
       final items = await direct(pages, ep, run);
       check(run);
-      final state = await Nas.call('/begin', {...meta, 'items': items});
+      final body = <String, dynamic>{...meta, 'items': items};
+      if (!coverSent &&
+          coverData != null &&
+          coverData.isNotEmpty &&
+          coverData.length <= 4 * 1024 * 1024) {
+        body['cover'] = base64Encode(coverData);
+      }
+      final state = await Nas.call('/begin', body);
       final key = state['key'] as String;
       if (epoch != run) {
         await Nas.call('/${cancelled ? 'cancel' : 'pause'}/$key');
         return;
       }
+      if (state['state'] != 'done') coverSent = true;
       if (state['state'] == 'done') {
         completed(key);
         continue;

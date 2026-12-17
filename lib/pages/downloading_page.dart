@@ -5,6 +5,7 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/network/download.dart';
+import 'package:venera/pages/library_page.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
@@ -81,6 +82,17 @@ class _DownloadingPageState extends State<DownloadingPage> {
                         ),
                         subtitle: Text("${e['time']}  ·  ${e['path']}"),
                       ),
+                  ],
+                  if (Nas.current != null) ...[
+                    FilledButton.icon(
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        App.rootContext.to(() => const LibraryPage());
+                      },
+                      icon: const Icon(Icons.local_library_outlined),
+                      label: const Text('打开漫画库'),
+                    ),
+                    const SizedBox(height: 8),
                   ],
                   OutlinedButton.icon(
                     onPressed: Nas.configure,

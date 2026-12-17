@@ -1,4 +1,5 @@
 import 'package:venera/network/nas.dart';
+import 'package:venera/network/nas_library.dart';
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -211,6 +212,22 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
 
   @override
   Future<Res<ComicDetails>> loadData() async {
+    if (widget.sourceKey == NasLibrary.sourceKey) {
+      if (isFirst) {
+        isFirst = false;
+        Future.microtask(() {
+          App.rootContext.to(
+            () => ReaderWithLoading(
+              id: widget.id,
+              sourceKey: NasLibrary.sourceKey,
+            ),
+          );
+          App.mainNavigatorKey!.currentContext!.pop();
+        });
+      }
+      await Future.delayed(const Duration(milliseconds: 200));
+      return const Res.error('Nas library');
+    }
     if (widget.sourceKey == 'local') {
       var localComic = LocalManager().find(widget.id, ComicType.local);
       if (localComic == null) {

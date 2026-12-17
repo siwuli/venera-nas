@@ -7,6 +7,9 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/consts.dart';
 import 'package:venera/utils/image.dart';
 
+import 'package:venera/network/nas.dart';
+import 'package:venera/network/nas_library.dart';
+
 import 'app_dio.dart';
 
 abstract class ImageDownloader {
@@ -16,6 +19,32 @@ abstract class ImageDownloader {
     String? cid,
   ]) async* {
     final cacheKey = "$url@$sourceKey${cid != null ? '@$cid' : ''}";
+    if (sourceKey == NasLibrary.sourceKey) {
+      final cache = await CacheManager().findCache(cacheKey);
+      if (cache != null) {
+        final data = await cache.readAsBytes();
+        yield ImageDownloadProgress(
+          currentBytes: data.length,
+          totalBytes: data.length,
+          imageBytes: data,
+        );
+        return;
+      }
+      final seriesId = cid ?? NasLibrary.parseSeriesId(url);
+      final data = seriesId == null
+          ? null
+          : await Nas.current?.seriesThumbnail(seriesId);
+      if (data == null || data.isEmpty) {
+        throw "Error: Empty response body.";
+      }
+      await CacheManager().writeCache(cacheKey, data);
+      yield ImageDownloadProgress(
+        currentBytes: data.length,
+        totalBytes: data.length,
+        imageBytes: data,
+      );
+      return;
+    }
     final cache = await CacheManager().findCache(cacheKey);
 
     if (cache != null) {
@@ -151,6 +180,32 @@ abstract class ImageDownloader {
     bool server = false,
   }) async* {
     final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
+    if (sourceKey == NasLibrary.sourceKey) {
+      final cache = server ? null : await CacheManager().findCache(cacheKey);
+      if (cache != null) {
+        final data = await cache.readAsBytes();
+        yield ImageDownloadProgress(
+          currentBytes: data.length,
+          totalBytes: data.length,
+          imageBytes: data,
+        );
+        return;
+      }
+      final parsed = NasLibrary.parsePageKey(imageKey);
+      final data = parsed == null
+          ? null
+          : await Nas.current?.bookPage(parsed.bookId, parsed.page);
+      if (data == null || data.isEmpty) {
+        throw "Error: Empty response body.";
+      }
+      if (!server) await CacheManager().writeCache(cacheKey, data);
+      yield ImageDownloadProgress(
+        currentBytes: data.length,
+        totalBytes: data.length,
+        imageBytes: data,
+      );
+      return;
+    }
     final cache = server ? null : await CacheManager().findCache(cacheKey);
 
     if (cache != null) {

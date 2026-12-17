@@ -41,6 +41,62 @@ class _ReaderWithLoadingState
 
   @override
   Future<Res<ReaderProps>> loadData() async {
+    if (widget.sourceKey == NasLibrary.sourceKey) {
+      final server = Nas.current;
+      try {
+        ({LibrarySeries series, List<LibraryBook> books})? detail;
+        if (server != null) {
+          try {
+            detail = await server.seriesDetail(widget.id);
+            NasLibrary.cacheSeries(detail.series, detail.books);
+          } catch (_) {
+            detail = null;
+          }
+        }
+        detail ??= NasLibrary.cachedSeries(widget.id);
+        if (detail == null) {
+          return Res.error(server == null ? '请先配置下载服务器' : '暂时无法连接漫画库');
+        }
+        final series = detail.series;
+        final books = detail.books;
+        final history = HistoryManager().find(widget.id, ComicType.nasLibrary);
+        var ep = history?.ep ?? 0;
+        var page = history?.page ?? 0;
+        // Prefer newer progress coming from Komga (e.g. read in the web UI).
+        DateTime? latest;
+        for (var i = 0; i < books.length; i++) {
+          final book = books[i];
+          if (!book.hasProgress) continue;
+          final readDate = DateTime.tryParse(book.readDate ?? '');
+          if (readDate == null) continue;
+          if (history != null && !readDate.isAfter(history.time)) continue;
+          if (latest == null || readDate.isAfter(latest)) {
+            latest = readDate;
+            ep = i + 1;
+            page = book.resumePage;
+          }
+        }
+        final merged =
+            history ?? NasLibrary.historyOf(series, ep: ep, page: page);
+        if (history != null && (ep != history.ep || page != history.page)) {
+          merged.ep = ep;
+          merged.page = page;
+        }
+        return Res(
+          ReaderProps(
+            type: ComicType.nasLibrary,
+            cid: series.id,
+            name: series.name,
+            chapters: NasLibrary.chaptersOf(books),
+            history: merged,
+            author: series.authors,
+            tags: const [],
+          ),
+        );
+      } catch (e) {
+        return Res.error(e.toString());
+      }
+    }
     var comicSource = ComicSource.find(widget.sourceKey);
     var history = HistoryManager().find(
       widget.id,
@@ -60,12 +116,8 @@ class _ReaderWithLoadingState
           cid: widget.id,
           name: localComic.title,
           chapters: localComic.chapters,
-          history: history ??
-              History.fromModel(
-                model: localComic,
-                ep: 0,
-                page: 0,
-              ),
+          history:
+              history ?? History.fromModel(model: localComic, ep: 0, page: 0),
           author: localComic.subtitle,
           tags: localComic.tags,
         ),
@@ -81,12 +133,8 @@ class _ReaderWithLoadingState
           cid: widget.id,
           name: comic.data.title,
           chapters: comic.data.chapters,
-          history: history ??
-              History.fromModel(
-                model: comic.data,
-                ep: 0,
-                page: 0,
-              ),
+          history:
+              history ?? History.fromModel(model: comic.data, ep: 0, page: 0),
           author: comic.data.findAuthor() ?? "",
           tags: comic.data.plainTags,
         ),

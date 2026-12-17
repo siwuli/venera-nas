@@ -150,7 +150,8 @@ abstract mixin class _ComicPageActions {
       if (selected == null || selected!.isEmpty) return;
       chosen = selected!.map((i) => comic.chapters!.ids.elementAt(i)).toList();
     }
-    final path = await Nas.choose(App.rootContext, title: comic.title);
+    final folder = Nas.seriesTitle(comicSource, comic.id, comic.title);
+    final path = await Nas.choose(App.rootContext, title: folder);
     if (path == null || LocalManager().isDownloading(comic.id, comic.comicType))
       return;
     LocalManager().addTask(

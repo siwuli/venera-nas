@@ -12,15 +12,17 @@ class ComicType {
   int get hashCode => value.hashCode;
 
   String get sourceKey {
-    if(this == local) {
+    if (this == local) {
       return "local";
+    } else if (this == nasLibrary) {
+      return "nas_library";
     } else {
       return comicSource!.key;
     }
   }
 
   ComicSource? get comicSource {
-    if(this == local) {
+    if (this == local || this == nasLibrary) {
       return null;
     } else {
       return ComicSource.fromIntKey(value);
@@ -29,9 +31,14 @@ class ComicType {
 
   static const local = ComicType(0);
 
+  /// Built-in source backed by the configured NAS / Komga library.
+  static const nasLibrary = ComicType(-1);
+
   factory ComicType.fromKey(String key) {
-    if(key == "local") {
+    if (key == "local") {
       return local;
+    } else if (key == "nas_library") {
+      return nasLibrary;
     } else {
       return ComicType(key.hashCode);
     }

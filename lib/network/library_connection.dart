@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'library_models.dart';
 
 class LibraryConnection {
   final Map<String, String> data;
@@ -155,6 +156,196 @@ class LibraryConnection {
 
   Future<void> scan(String root) async {
     await json('POST', '/api/v1/libraries/${Uri.encodeComponent(root)}/scan');
+  }
+
+  // ---------- Browsing / reading the Komga library ----------
+
+  String _withQuery(String path, Map<String, String> query) =>
+      query.isEmpty ? path : '$path?${Uri(queryParameters: query).query}';
+
+  Future<({List<LibrarySeries> items, int total})> _fetchSeries(
+    String root, {
+    required int page,
+    required int size,
+    required String search,
+  }) async {
+    dynamic res;
+    if (bridge) {
+      res = await json('POST', '/library/series', {
+        'root': root,
+        'page': page,
+        'size': size,
+        if (search.isNotEmpty) 'search': search,
+      });
+    } else {
+      res = await json(
+        'GET',
+        _withQuery('/api/v1/series', {
+          'library_id': root,
+          'page': '$page',
+          'size': '$size',
+          'sort': 'created,desc',
+          if (search.isNotEmpty) 'search': search,
+        }),
+      );
+    }
+    final map = Map<String, dynamic>.from(res as Map);
+    final items = (map['content'] as List? ?? [])
+        .whereType<Map>()
+        .map((e) => LibrarySeries.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+    final total = map['totalElements'] is num
+        ? (map['totalElements'] as num).toInt()
+        : items.length;
+    return (items: items, total: total);
+  }
+
+  /// Komga's text search only covers metadata, not folder names. When a search
+  /// returns nothing, fall back to matching the displayed series names (for
+  /// example "JM1445889").
+  Future<({List<LibrarySeries> items, int total})?> _searchNames(
+    String root,
+    String keyword,
+    int page,
+    int size,
+  ) async {
+    const chunk = 60;
+    final needle = keyword.toLowerCase();
+    final matched = <LibrarySeries>[];
+    for (var p = 0; p < 10; p++) {
+      final res = await _fetchSeries(root, page: p, size: chunk, search: '');
+      for (final item in res.items) {
+        if (item.name.toLowerCase().contains(needle)) matched.add(item);
+      }
+      if (res.items.length < chunk || (p + 1) * chunk >= res.total) break;
+    }
+    if (matched.isEmpty) return null;
+    final start = page * size;
+    if (start >= matched.length) {
+      return (items: <LibrarySeries>[], total: matched.length);
+    }
+    final end = (start + size).clamp(0, matched.length);
+    return (items: matched.sublist(start, end), total: matched.length);
+  }
+
+  Future<({List<LibrarySeries> items, int total})> listSeries(
+    String root, {
+    int page = 0,
+    int size = 30,
+    String search = '',
+  }) async {
+    final keyword = search.trim();
+    final result = await _fetchSeries(
+      root,
+      page: page,
+      size: size,
+      search: keyword,
+    );
+    if (keyword.isEmpty || result.total > 0) return result;
+    try {
+      final fallback = await _searchNames(root, keyword, page, size);
+      if (fallback != null) return fallback;
+    } catch (_) {
+      // Fall back to the server result when scanning names fails.
+    }
+    return result;
+  }
+
+  Future<({LibrarySeries series, List<LibraryBook> books})> seriesDetail(
+    String id,
+  ) async {
+    final encoded = Uri.encodeComponent(id);
+    Map<String, dynamic> series;
+    List<dynamic> rawBooks;
+    if (bridge) {
+      final res = Map<String, dynamic>.from(
+        await json('POST', '/library/series/$encoded') as Map,
+      );
+      series = Map<String, dynamic>.from(res['series'] as Map);
+      rawBooks = res['books'] as List? ?? [];
+    } else {
+      series = Map<String, dynamic>.from(
+        await json('GET', '/api/v1/series/$encoded') as Map,
+      );
+      final res = Map<String, dynamic>.from(
+        await json(
+              'GET',
+              _withQuery('/api/v1/series/$encoded/books', {
+                'unpaged': 'true',
+                'sort': 'number,asc',
+              }),
+            )
+            as Map,
+      );
+      rawBooks = res['content'] as List? ?? [];
+    }
+    final books =
+        rawBooks
+            .whereType<Map>()
+            .map((e) => LibraryBook.fromJson(Map<String, dynamic>.from(e)))
+            .toList()
+          ..sort((a, b) {
+            final n = a.number.compareTo(b.number);
+            return n != 0 ? n : a.name.compareTo(b.name);
+          });
+    return (series: LibrarySeries.fromJson(series), books: books);
+  }
+
+  Future<Uint8List> _imageBytes(String path, {required bool post}) async {
+    final response = await request(
+      post ? 'POST' : 'GET',
+      path,
+      bytes: post ? Uint8List(0) : null,
+    );
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response.timeout(const Duration(seconds: 45))) {
+      builder.add(chunk);
+    }
+    final data = builder.takeBytes();
+    final code = response.statusCode;
+    if (code == 401 || code == 403) throw '认证失败或权限不足（$code）';
+    if (code < 200 || code >= 300) throw '图片加载失败（$code）';
+    if (data.isEmpty) throw '图片为空';
+    return data;
+  }
+
+  Future<Uint8List> seriesThumbnail(String id) {
+    final encoded = Uri.encodeComponent(id);
+    return bridge
+        ? _imageBytes('/library/series/$encoded/thumbnail', post: true)
+        : _imageBytes('/api/v1/series/$encoded/thumbnail', post: false);
+  }
+
+  Future<Uint8List> bookThumbnail(String id) {
+    final encoded = Uri.encodeComponent(id);
+    return bridge
+        ? _imageBytes('/library/books/$encoded/thumbnail', post: true)
+        : _imageBytes('/api/v1/books/$encoded/thumbnail', post: false);
+  }
+
+  Future<Uint8List> bookPage(String bookId, int page) {
+    final encoded = Uri.encodeComponent(bookId);
+    return bridge
+        ? _imageBytes('/library/books/$encoded/pages/$page', post: true)
+        : _imageBytes('/api/v1/books/$encoded/pages/$page', post: false);
+  }
+
+  Future<void> updateProgress(
+    String bookId, {
+    int? page,
+    bool? completed,
+  }) async {
+    final body = <String, dynamic>{
+      if (page != null) 'page': page,
+      if (completed != null) 'completed': completed,
+    };
+    if (body.isEmpty) return;
+    final encoded = Uri.encodeComponent(bookId);
+    if (bridge) {
+      await json('POST', '/library/progress/$encoded', body);
+    } else {
+      await json('PATCH', '/api/v1/books/$encoded/read-progress', body);
+    }
   }
 
   Future<int> _dav(

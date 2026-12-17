@@ -38,6 +38,62 @@ class _ReaderImagesState extends State<_ReaderImages> {
   void load() async {
     if (inProgress) return;
     inProgress = true;
+    if (reader.type == ComicType.nasLibrary) {
+      try {
+        final chapters = reader.widget.chapters;
+        final bookId = chapters?.ids.elementAtOrNull(reader.chapter - 1);
+        if (bookId == null) throw '章节不存在';
+        var total = 0;
+        final server = Nas.current;
+        if (server != null) {
+          try {
+            final detail = await server.seriesDetail(reader.cid);
+            for (final book in detail.books) {
+              if (book.id == bookId) {
+                total = book.pages;
+                break;
+              }
+            }
+          } catch (_) {
+            // Fall back to the cached page count when offline.
+          }
+        }
+        if (total <= 0) {
+          final cached = NasLibrary.cachedSeries(reader.cid);
+          if (cached != null) {
+            for (final book in cached.books) {
+              if (book.id == bookId) {
+                total = book.pages;
+                break;
+              }
+            }
+          }
+        }
+        if (total <= 0) total = reader.history?.maxPage ?? 0;
+        if (total <= 0) throw '无法获取章节页数，请检查服务器连接';
+        final images = List<String>.generate(
+          total,
+          (i) => NasLibrary.pageKey(bookId, i + 1),
+        );
+        setState(() {
+          reader.images = images;
+          reader.isLoading = false;
+          inProgress = false;
+          _handleJumpToLastPage();
+          Future.microtask(() {
+            reader.updateHistory();
+          });
+        });
+      } catch (e) {
+        setState(() {
+          error = e.toString();
+          reader.isLoading = false;
+          inProgress = false;
+        });
+      }
+      context.readerScaffold.update();
+      return;
+    }
     if (reader.type == ComicType.local ||
         (LocalManager().isDownloaded(
           reader.cid,
@@ -382,7 +438,8 @@ class _GalleryModeState extends State<_GalleryMode>
         },
         onPageChanged: (i) {
           if (i == 0) {
-            if (reader.isFirstChapterOfGroup || !reader.toPrevChapter(toLastPage: true)) {
+            if (reader.isFirstChapterOfGroup ||
+                !reader.toPrevChapter(toLastPage: true)) {
               controller.jumpToPage(1);
             }
           } else if (i == totalPages + 1) {
@@ -1221,11 +1278,13 @@ ImageProvider _createImageProviderFromKey(
   var reader = context.reader;
   return ReaderImageProvider(
     imageKey,
-    reader.type.comicSource?.key,
+    reader.type.sourceKey,
     reader.cid,
     reader.eid,
     reader.page,
-    enableResize: reader.mode.isContinuous, // For continuous mode, we need to resize the image to improve performance
+    enableResize: reader
+        .mode
+        .isContinuous, // For continuous mode, we need to resize the image to improve performance
   );
 }
 
@@ -1258,7 +1317,7 @@ void _preDownloadImage(int page, BuildContext context) {
   }
   var cid = reader.cid;
   var eid = reader.eid;
-  var sourceKey = reader.type.comicSource?.key;
+  var sourceKey = reader.type.sourceKey;
   ImageDownloader.loadComicImage(imageKey, sourceKey, cid, eid);
 }
 

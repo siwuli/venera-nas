@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/comic_source/comic_source.dart';
 
 import 'package:venera/foundation/local.dart';
 import 'library_connection.dart';
@@ -93,12 +94,23 @@ class Nas {
 
   static List<Map> get recent =>
       List<Map>.from(appdata.implicitData['nasRecent'] ?? []);
-  static String folder(String s) {
+  static String folder(String s, {int max = 48}) {
     s = s
-        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_')
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
         .trim()
         .replaceFirst(RegExp(r'^[. ]+'), '');
-    return s.isEmpty ? '未命名' : String.fromCharCodes(s.runes.take(48)).trim();
+    if (s.isEmpty) return '未命名';
+    return String.fromCharCodes(s.runes.take(max)).trim();
+  }
+
+  /// Series folder name. JM downloads follow the existing jm-downloader
+  /// library layout: `JM<aid>-<title>` (title cleaned and capped at 60 chars).
+  static String seriesTitle(ComicSource source, String id, String title) {
+    if (source.key == 'jm' && RegExp(r'^[0-9]{1,12}$').hasMatch(id)) {
+      return 'JM$id-${folder(title, max: 60)}';
+    }
+    return folder(title);
   }
 
   static String get saved => [
@@ -152,13 +164,8 @@ class NasPath {
     label.isEmpty ? root : label,
     relative,
   ].where((s) => s.isNotEmpty).join('/');
-  NasPath forTitle(String name) => NasPath(
-    root,
-    sub,
-    series.isEmpty ? Nas.folder(name) : series,
-    prefix,
-    label,
-  );
+  NasPath forTitle(String name) =>
+      NasPath(root, sub, series.isEmpty ? name : series, prefix, label);
   Map<String, dynamic> toJson() => {
     'root': root,
     'sub': sub,
@@ -189,7 +196,7 @@ class _PickerState extends State<_Picker> {
       : null;
   late String prefix = appdata.implicitData['nasDav_$root'] ?? '';
   late String sub = appdata.implicitData['nasSub'] ?? '';
-  late String series = widget.title == null ? '' : Nas.folder(widget.title!);
+  late String series = widget.title ?? '';
   @override
   Widget build(BuildContext context) {
     final dir = NasPath(

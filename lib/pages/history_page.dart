@@ -4,6 +4,7 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/network/nas_library.dart';
 import 'package:venera/utils/translations.dart';
 
 class HistoryPage extends StatefulWidget {
@@ -71,21 +72,15 @@ class _HistoryPageState extends State<HistoryPage> {
         comic.id,
         ComicType(int.parse(comic.sourceKey.split(':')[1])),
       );
-    } else if (comic.sourceKey == 'local') {
-      HistoryManager().remove(
-        comic.id,
-        ComicType.local,
-      );
     } else {
-      HistoryManager().remove(
-        comic.id,
-        ComicType(comic.sourceKey.hashCode),
-      );
+      HistoryManager().remove(comic.id, ComicType.fromKey(comic.sourceKey));
     }
   }
 
   void _refreshHistory(History comic) async {
-    var result = await HistoryManager().refreshHistoryInfo(comic);
+    var result = comic.sourceKey == NasLibrary.sourceKey
+        ? await NasLibrary.refreshHistory(comic)
+        : await HistoryManager().refreshHistoryInfo(comic);
     if (result) {
       if (mounted) {
         App.rootContext.showMessage(message: "Refresh Success".tl);
@@ -115,8 +110,7 @@ class _HistoryPageState extends State<HistoryPage> {
     int failed = 0;
     int skipped = 0;
 
-    await for (var progress
-        in HistoryManager().refreshAllHistoriesStream()) {
+    await for (var progress in HistoryManager().refreshAllHistoriesStream()) {
       if (isCanceled) {
         return;
       }
@@ -135,10 +129,10 @@ class _HistoryPageState extends State<HistoryPage> {
         message:
             "Refresh Completed: Success @success, Failed @failed, Skipped @skipped"
                 .tlParams({
-          'success': success,
-          'failed': failed,
-          'skipped': skipped,
-        }),
+                  'success': success,
+                  'failed': failed,
+                  'skipped': skipped,
+                }),
       );
     }
   }
@@ -147,19 +141,19 @@ class _HistoryPageState extends State<HistoryPage> {
   Widget build(BuildContext context) {
     List<Widget> selectActions = [
       IconButton(
-          icon: const Icon(Icons.select_all),
-          tooltip: "Select All".tl,
-          onPressed: selectAll
+        icon: const Icon(Icons.select_all),
+        tooltip: "Select All".tl,
+        onPressed: selectAll,
       ),
       IconButton(
-          icon: const Icon(Icons.deselect),
-          tooltip: "Deselect".tl,
-          onPressed: deSelect
+        icon: const Icon(Icons.deselect),
+        tooltip: "Deselect".tl,
+        onPressed: deSelect,
       ),
       IconButton(
-          icon: const Icon(Icons.flip),
-          tooltip: "Invert Selection".tl,
-          onPressed: invertSelection
+        icon: const Icon(Icons.flip),
+        tooltip: "Invert Selection".tl,
+        onPressed: invertSelection,
       ),
       IconButton(
         icon: const Icon(Icons.delete),
@@ -289,6 +283,7 @@ class _HistoryPageState extends State<HistoryPage> {
                     }
                   : null,
               badgeBuilder: (c) {
+                if (c.sourceKey == NasLibrary.sourceKey) return '漫画库';
                 return ComicSource.find(c.sourceKey)?.name;
               },
               menuBuilder: (c) {
@@ -320,17 +315,13 @@ class _HistoryPageState extends State<HistoryPage> {
   String getDescription(History h) {
     var res = "";
     if (h.ep >= 1) {
-      res += "Chapter @ep".tlParams({
-        "ep": h.ep,
-      });
+      res += "Chapter @ep".tlParams({"ep": h.ep});
     }
     if (h.page >= 1) {
       if (h.ep >= 1) {
         res += " - ";
       }
-      res += "Page @page".tlParams({
-        "page": h.page,
-      });
+      res += "Page @page".tlParams({"page": h.page});
     }
     return res;
   }

@@ -1,0 +1,739 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/comic_type.dart';
+import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/image_provider/library_image_provider.dart';
+import 'package:venera/network/library_models.dart';
+import 'package:venera/network/nas.dart';
+import 'package:venera/network/nas_library.dart';
+import 'package:venera/pages/reader/reader.dart';
+
+class LibraryPage extends StatefulWidget {
+  const LibraryPage({super.key});
+
+  @override
+  State<LibraryPage> createState() => _LibraryPageState();
+}
+
+class _LibraryPageState extends State<LibraryPage> {
+  static const _pageSize = 30;
+
+  final _search = TextEditingController();
+  final _scroll = ScrollController();
+  Timer? _debounce;
+  Map<String, String> _roots = {};
+  String? _root;
+  final _items = <LibrarySeries>[];
+  int _total = 0;
+  int _page = 0;
+  int _generation = 0;
+  bool _initializing = true;
+  bool _loading = false;
+  bool _loadingMore = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_onScroll);
+    _init();
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _search.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    if (_scroll.position.extentAfter < 500) _loadMore();
+  }
+
+  Future<void> _init() async {
+    final server = Nas.current;
+    if (server == null) {
+      setState(() {
+        _initializing = false;
+        _error = '请先配置下载服务器';
+      });
+      return;
+    }
+    try {
+      final roots = await server.libraries();
+      if (!mounted) return;
+      final saved = appdata.implicitData['nasLibraryRoot'];
+      setState(() {
+        _roots = roots;
+        _root = roots.containsKey(saved) ? saved : roots.keys.firstOrNull;
+        _initializing = false;
+        _error = null;
+      });
+      if (_root != null) {
+        await _reload();
+      } else {
+        setState(() => _error = '服务器没有可用的漫画库');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _initializing = false;
+        _error = e is String ? e : '无法连接漫画库，请检查服务器设置';
+      });
+    }
+  }
+
+  Future<void> _reload() async {
+    _debounce?.cancel();
+    final gen = ++_generation;
+    final server = Nas.current;
+    final root = _root;
+    if (server == null || root == null) return;
+    setState(() {
+      _loading = true;
+      _loadingMore = false;
+      _error = null;
+    });
+    try {
+      final res = await server.listSeries(
+        root,
+        page: 0,
+        size: _pageSize,
+        search: _search.text,
+      );
+      if (!mounted || gen != _generation) return;
+      setState(() {
+        _items
+          ..clear()
+          ..addAll(res.items);
+        _total = res.total;
+        _page = 0;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || gen != _generation) return;
+      setState(() {
+        _loading = false;
+        _error = e is String ? e : '加载漫画库失败';
+      });
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_loading || _loadingMore || _items.length >= _total) return;
+    final gen = _generation;
+    final server = Nas.current;
+    final root = _root;
+    if (server == null || root == null) return;
+    setState(() => _loadingMore = true);
+    try {
+      final res = await server.listSeries(
+        root,
+        page: _page + 1,
+        size: _pageSize,
+        search: _search.text,
+      );
+      if (!mounted || gen != _generation) return;
+      setState(() {
+        _items.addAll(res.items);
+        _total = res.total;
+        _page++;
+      });
+    } catch (_) {
+      // Keep the current list; scrolling again retries.
+    } finally {
+      if (mounted && gen == _generation) {
+        setState(() => _loadingMore = false);
+      }
+    }
+  }
+
+  void _selectRoot(String root) {
+    if (_root == root) return;
+    setState(() => _root = root);
+    appdata.implicitData['nasLibraryRoot'] = root;
+    appdata.writeImplicitData();
+    _reload();
+  }
+
+  void _onSearchChanged(String _) {
+    if (mounted) setState(() {});
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 400), _reload);
+  }
+
+  Future<void> _openSettings() async {
+    await Nas.configure();
+    if (!mounted) return;
+    setState(() {
+      _initializing = true;
+      _error = null;
+      _roots = {};
+      _root = null;
+      _items.clear();
+      _total = 0;
+    });
+    await _init();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('漫画库'),
+        actions: [
+          IconButton(
+            tooltip: '刷新',
+            onPressed: _root == null || _loading ? null : _reload,
+            icon: const Icon(Icons.refresh),
+          ),
+          IconButton(
+            tooltip: '服务器设置',
+            onPressed: _openSettings,
+            icon: const Icon(Icons.tune),
+          ),
+        ],
+      ),
+      body: _initializing
+          ? const Center(child: CircularProgressIndicator())
+          : _buildBody(context),
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
+    final colors = context.colorScheme;
+    if (_error != null && _items.isEmpty && !_loading) {
+      return _MessageView(
+        icon: Icons.cloud_off_outlined,
+        title: _error!,
+        subtitle: '检查下载服务器地址、令牌和网络连接',
+        action: FilledButton(
+          onPressed: _root == null ? _openSettings : _reload,
+          child: Text(_root == null ? '打开服务器设置' : '重试'),
+        ),
+      );
+    }
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          child: TextField(
+            controller: _search,
+            onChanged: _onSearchChanged,
+            textInputAction: TextInputAction.search,
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: '搜索漫画',
+              prefixIcon: const Icon(Icons.search, size: 20),
+              suffixIcon: _search.text.isEmpty
+                  ? null
+                  : IconButton(
+                      icon: const Icon(Icons.clear, size: 18),
+                      onPressed: () {
+                        _search.clear();
+                        _onSearchChanged('');
+                      },
+                    ),
+              border: const OutlineInputBorder(),
+            ),
+          ),
+        ),
+        if (_roots.length > 1)
+          SizedBox(
+            height: 46,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              children: [
+                for (final entry in _roots.entries)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(entry.value),
+                      selected: _root == entry.key,
+                      onSelected: (_) => _selectRoot(entry.key),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        Expanded(child: _buildContent(context, colors)),
+      ],
+    );
+  }
+
+  Widget _buildContent(BuildContext context, ColorScheme colors) {
+    if (_loading && _items.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final keyword = _search.text.trim();
+    if (_items.isEmpty) {
+      return _MessageView(
+        icon: Icons.menu_book_outlined,
+        title: keyword.isEmpty ? '这个漫画库还没有漫画' : '没有找到匹配的漫画',
+        subtitle: keyword.isEmpty ? '在 Venera 里下载到服务器后，刷新就能看到' : null,
+      );
+    }
+    final width = context.width;
+    final cols = width >= 900
+        ? 6
+        : width >= 700
+        ? 5
+        : width >= 520
+        ? 4
+        : 3;
+    return RefreshIndicator(
+      onRefresh: _reload,
+      child: CustomScrollView(
+        controller: _scroll,
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+            sliver: SliverGrid(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: cols,
+                mainAxisSpacing: 14,
+                crossAxisSpacing: 12,
+                childAspectRatio: 0.54,
+              ),
+              delegate: SliverChildBuilderDelegate((context, i) {
+                final series = _items[i];
+                return _SeriesCard(
+                  series: series,
+                  onTap: () async {
+                    await context.to(
+                      () => LibrarySeriesPage(
+                        seriesId: series.id,
+                        title: series.name,
+                      ),
+                    );
+                    if (mounted) _reload();
+                  },
+                );
+              }, childCount: _items.length),
+            ),
+          ),
+          if (_loadingMore)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.all(16),
+                child: Center(child: CircularProgressIndicator()),
+              ),
+            )
+          else if (_items.length < _total)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.all(12),
+                child: Center(
+                  child: Text('继续下拉加载更多', style: TextStyle(fontSize: 12)),
+                ),
+              ),
+            )
+          else
+            const SliverToBoxAdapter(child: SizedBox(height: 16)),
+        ],
+      ),
+    );
+  }
+}
+
+class _SeriesCard extends StatelessWidget {
+  const _SeriesCard({required this.series, required this.onTap});
+
+  final LibrarySeries series;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colorScheme;
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Container(
+                width: double.infinity,
+                color: colors.surfaceContainerHighest,
+                child: Image(
+                  image: ResizeImage(
+                    LibraryImageProvider.seriesThumbnail(series.id),
+                    width: 360,
+                  ),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => Center(
+                    child: Icon(
+                      Icons.broken_image_outlined,
+                      color: colors.outline,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            series.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.25,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            series.progressLabel,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class LibrarySeriesPage extends StatefulWidget {
+  const LibrarySeriesPage({
+    super.key,
+    required this.seriesId,
+    required this.title,
+  });
+
+  final String seriesId;
+  final String title;
+
+  @override
+  State<LibrarySeriesPage> createState() => _LibrarySeriesPageState();
+}
+
+class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
+  LibrarySeries? _series;
+  List<LibraryBook> _books = [];
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final server = Nas.current;
+    if (server == null) {
+      setState(() {
+        _loading = false;
+        _error = '请先配置下载服务器';
+      });
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final res = await server.seriesDetail(widget.seriesId);
+      NasLibrary.cacheSeries(res.series, res.books);
+      if (!mounted) return;
+      setState(() {
+        _series = res.series;
+        _books = res.books;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e is String ? e : '加载失败，请检查连接';
+      });
+    }
+  }
+
+  LibraryBook? _nextBook() {
+    if (_books.isEmpty) return null;
+    LibraryBook? latest;
+    for (final b in _books) {
+      if (b.hasProgress && !b.completed) {
+        if (latest == null ||
+            (b.readDate ?? '').compareTo(latest.readDate ?? '') > 0) {
+          latest = b;
+        }
+      }
+    }
+    if (latest != null) return latest;
+    for (final b in _books) {
+      if (!b.completed) return b;
+    }
+    return _books.first;
+  }
+
+  Future<void> _open(LibraryBook book) async {
+    final series = _series;
+    if (series == null || _books.isEmpty) return;
+    final index = _books.indexWhere((b) => b.id == book.id);
+    final ep = (index < 0 ? 0 : index) + 1;
+    final initialPage = book.hasProgress ? book.resumePage : 1;
+    final entry =
+        HistoryManager().find(series.id, ComicType.nasLibrary) ??
+        NasLibrary.historyOf(series, ep: ep, page: initialPage);
+    await context.to(
+      () => Reader(
+        type: ComicType.nasLibrary,
+        cid: series.id,
+        name: series.name,
+        chapters: NasLibrary.chaptersOf(_books),
+        history: entry,
+        initialChapter: ep,
+        initialPage: initialPage,
+        author: series.authors,
+        tags: const [],
+      ),
+    );
+    if (mounted) await _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colorScheme;
+    final title = _series?.name.isNotEmpty == true
+        ? _series!.name
+        : widget.title;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: '刷新',
+            onPressed: _loading ? null : _load,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: _series == null && _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _series == null && _error != null
+          ? _MessageView(
+              icon: Icons.error_outline,
+              title: _error!,
+              action: OutlinedButton(onPressed: _load, child: const Text('重试')),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+                children: _buildContent(context, colors, title),
+              ),
+            ),
+    );
+  }
+
+  List<Widget> _buildContent(
+    BuildContext context,
+    ColorScheme colors,
+    String title,
+  ) {
+    final series = _series;
+    final next = _nextBook();
+    final children = <Widget>[];
+    if (series != null) {
+      children.add(
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: SizedBox(
+                width: 104,
+                height: 150,
+                child: Image(
+                  image: ResizeImage(
+                    LibraryImageProvider.seriesThumbnail(series.id),
+                    width: 360,
+                  ),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => Container(
+                    color: colors.surfaceContainerHighest,
+                    child: Icon(
+                      Icons.broken_image_outlined,
+                      color: colors.outline,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: ts.s16.bold,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    [
+                      '共 ${series.booksCount} 话',
+                      if (series.progressLabel.isNotEmpty) series.progressLabel,
+                    ].join(' · '),
+                    style: ts.s12.withColor(colors.onSurfaceVariant),
+                  ),
+                  if (series.authors.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      series.authors,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ts.s12.withColor(colors.onSurfaceVariant),
+                    ),
+                  ],
+                  if (series.summary.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      series.summary,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: ts.s12.withColor(colors.onSurfaceVariant),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+      children.add(const SizedBox(height: 14));
+      if (next != null) {
+        final actionLabel = next.hasProgress && !next.completed
+            ? '继续阅读 · ${next.nameLabel}'
+            : next.completed
+            ? '重新阅读 · ${next.nameLabel}'
+            : '开始阅读 · ${next.nameLabel}';
+        children.add(
+          FilledButton.icon(
+            onPressed: () => _open(next),
+            icon: const Icon(Icons.play_arrow_rounded),
+            label: Text(
+              actionLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        );
+        children.add(const SizedBox(height: 18));
+      }
+    }
+    children.add(
+      Text('章节', style: ts.s14.bold.withColor(colors.onSurfaceVariant)),
+    );
+    children.add(const SizedBox(height: 4));
+    if (_books.isEmpty) {
+      children.add(
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 30),
+          child: Center(child: Text('没有可阅读的章节')),
+        ),
+      );
+    } else {
+      for (final book in _books) {
+        children.add(_BookTile(book: book, onTap: () => _open(book)));
+      }
+    }
+    return children;
+  }
+}
+
+class _BookTile extends StatelessWidget {
+  const _BookTile({required this.book, required this.onTap});
+
+  final LibraryBook book;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colorScheme;
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: CircleAvatar(
+        backgroundColor: book.completed
+            ? colors.primaryContainer
+            : colors.surfaceContainerHighest,
+        foregroundColor: book.completed
+            ? colors.onPrimaryContainer
+            : colors.onSurfaceVariant,
+        child: book.completed
+            ? const Icon(Icons.check, size: 18)
+            : Text(
+                book.number > 0 ? book.number.toString() : '#',
+                style: const TextStyle(fontSize: 13),
+              ),
+      ),
+      title: Text(book.nameLabel, maxLines: 2, overflow: TextOverflow.ellipsis),
+      subtitle: book.progressLabel.isEmpty
+          ? null
+          : Text(
+              book.progressLabel,
+              style: ts.s12.withColor(
+                book.completed ? colors.primary : colors.onSurfaceVariant,
+              ),
+            ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: onTap,
+    );
+  }
+}
+
+class _MessageView extends StatelessWidget {
+  const _MessageView({
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    this.action,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 44, color: colors.outline),
+            const SizedBox(height: 12),
+            Text(title, textAlign: TextAlign.center, style: ts.s16),
+            if (subtitle != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                subtitle!,
+                textAlign: TextAlign.center,
+                style: ts.s12.withColor(colors.onSurfaceVariant),
+              ),
+            ],
+            if (action != null) ...[const SizedBox(height: 16), action!],
+          ],
+        ),
+      ),
+    );
+  }
+}

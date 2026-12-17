@@ -241,10 +241,15 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
   }
 
   Future<void> downloadBooks(List<FavoriteItem> books) async {
-    final path = await Nas.choose(
-      App.rootContext,
-      title: books.length == 1 ? books.first.title : null,
-    );
+    String? title;
+    if (books.length == 1) {
+      final c = books.first;
+      final source = c.type.comicSource;
+      title = source == null
+          ? Nas.folder(c.title)
+          : Nas.seriesTitle(source, c.id, c.title);
+    }
+    final path = await Nas.choose(App.rootContext, title: title);
     if (path == null) return;
     int count = 0;
     for (final c in books) {
@@ -252,7 +257,12 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
       if (source == null || LocalManager().isDownloading(c.id, c.type))
         continue;
       LocalManager().addTask(
-        NasTask(source, c.id, c.title, path.forTitle(c.title)),
+        NasTask(
+          source,
+          c.id,
+          c.title,
+          path.forTitle(Nas.seriesTitle(source, c.id, c.title)),
+        ),
       );
       count++;
     }

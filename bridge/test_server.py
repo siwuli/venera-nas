@@ -1,12 +1,71 @@
 """Run with python -m unittest in the bridge directory. No live service required."""
 
+import base64
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
+
+
+class FakeResponse:
+    def __init__(self, payload=None, content=b"", status_code=200):
+        self.payload = payload
+        self.content = content
+        self.status_code = status_code
+
+    def json(self):
+        return self.payload
+
+
+class FakeSession:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.headers = {}
+        self.auth = None
+        self.trust_env = True
+        self.calls = []
+
+    def _call(self, method, url, **kwargs):
+        if not self.responses:
+            raise AssertionError("Unexpected Komga request")
+        self.calls.append((method, url, kwargs))
+        return self.responses.pop(0)
+
+    def get(self, url, **kwargs):
+        return self._call("GET", url, **kwargs)
+
+    def patch(self, url, **kwargs):
+        return self._call("PATCH", url, **kwargs)
+
+
+class RecordingHandler:
+    def __init__(self, token, path, body=b""):
+        self.path = path
+        self.headers = {
+            "Authorization": token,
+            "Content-Length": str(len(body)),
+        }
+        self.rfile = io.BytesIO(body)
+        self.wfile = io.BytesIO()
+        self.sent = []
+        self.close_connection = False
+
+    def send_response(self, code):
+        self.sent.append(("status", code))
+
+    def send_header(self, name, value):
+        self.sent.append((name, value))
+
+    def end_headers(self):
+        pass
+
+    def send_error(self, code):
+        self.sent.append(("error", code))
 
 
 class TestBridge(unittest.TestCase):
@@ -19,7 +78,12 @@ class TestBridge(unittest.TestCase):
         (work / "token").write_text("x" * 48)
         (work / "komga.json").write_text(
             json.dumps(
-                {"media": str(self.root.parent), "roots": {"Books": {"name": "Test"}}}
+                {
+                    "media": str(self.root.parent),
+                    "roots": {"Books": {"name": "Test", "id": "lib-books"}},
+                    "komga_url": "http://komga.test/",
+                    "api_key": "secret",
+                }
             )
         )
         src = Path(__file__).resolve().with_name("server.py")
@@ -47,8 +111,31 @@ class TestBridge(unittest.TestCase):
             source="demo",
         )
 
+        def cancel_scans():
+            for timer in self.b.scans.values():
+                timer.cancel()
+
+        self.addCleanup(cancel_scans)
+
+    @property
+    def series_dir(self):
+        return self.root / "测试" / "Series"
+
     def begin(self, **kwargs):
         return self.b.route("/begin", json.dumps(self.m | kwargs).encode())
+
+    def use_session(self, *responses):
+        session = FakeSession(*responses)
+        patcher = patch.object(self.b.requests, "Session", return_value=session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return session
+
+    def save_pages_and_finish(self, key, pages=None):
+        pages = pages if pages is not None else [self.image] * self.m["count"]
+        for i, data in enumerate(pages):
+            self.b.route(f"/page/{key}/{i}", data)
+        self.b.route(f"/finish/{key}", b"")
 
     def test_traversal(self):
         for path in ["../other", "/tmp", "foo//bar", "x\\y", ".hidden"]:
@@ -74,8 +161,6 @@ class TestBridge(unittest.TestCase):
         self.assertFalse(list(self.root.rglob("*.cbz")))
         self.b.route("/page/" + key + "/0", self.image)
         self.b.route("/finish/" + key, b"")
-        for timer in self.b.scans.values():
-            timer.cancel()
         self.assertEqual(self.begin()["state"], "done")
         books = list(self.root.rglob("*.cbz"))
         self.assertEqual(len(books), 1)
@@ -88,3 +173,397 @@ class TestBridge(unittest.TestCase):
         key = self.begin()["key"]
         self.b.route("/cancel/" + key, b"")
         self.assertEqual(self.b.route("/status/" + key, b"")["state"], "gone")
+
+    def test_jm_filename(self):
+        self.m.update(source="jm", number=1)
+        with self.assertRaises(ValueError):
+            self.begin(number=0)
+        with self.assertRaises(ValueError):
+            self.begin(number=100000000)
+        key = self.begin()["key"]
+        self.save_pages_and_finish(key)
+        book = self.series_dir / "01.cbz"
+        self.assertEqual(list(self.series_dir.glob("*.cbz")), [book])
+        self.assertEqual(self.begin(), {"state": "done", "key": key})
+
+    def test_cover_from_begin(self):
+        cover = base64.b64encode(self.image).decode()
+        key = self.begin(cover=cover)["key"]
+        stage = self.b.STAGE / key
+        meta = json.loads((stage / "meta").read_bytes())
+        self.assertNotIn("cover", meta)
+        self.assertEqual((stage / "cover").read_bytes(), self.image)
+        jpg = b"\xff\xd8\xff" + b"x" * 20 + b"\xff\xd9"
+        self.save_pages_and_finish(key, [jpg, self.image])
+        self.assertEqual((self.series_dir / "cover.png").read_bytes(), self.image)
+        self.assertFalse((self.series_dir / "cover.jpg").exists())
+        self.assertEqual(list(self.series_dir.glob(".*.tmp")), [])
+
+    def test_cover_not_overwritten(self):
+        self.series_dir.mkdir(parents=True)
+        old = b"existing-cover"
+        (self.series_dir / "cover.jpg").write_bytes(old)
+        cover = base64.b64encode(self.image).decode()
+        key = self.begin(cover=cover)["key"]
+        self.save_pages_and_finish(key)
+        self.assertEqual((self.series_dir / "cover.jpg").read_bytes(), old)
+        self.assertFalse((self.series_dir / "cover.png").exists())
+
+    def test_cover_from_first_page(self):
+        key = self.begin()["key"]
+        self.save_pages_and_finish(key)
+        self.assertEqual((self.series_dir / "cover.png").read_bytes(), self.image)
+
+    def test_library_series(self):
+        raw = {
+            "id": "series-1",
+            "name": "Series One",
+            "booksCount": 4,
+            "booksReadCount": 1,
+            "booksUnreadCount": 2,
+            "booksInProgressCount": 1,
+            "created": "2026-01-01T00:00:00Z",
+            "lastModified": "2026-01-02T00:00:00Z",
+            "libraryId": "lib-books",
+            "metadata": {"title": "drop me"},
+        }
+        expected = {
+            k: raw[k]
+            for k in (
+                "id",
+                "name",
+                "booksCount",
+                "booksReadCount",
+                "booksUnreadCount",
+                "booksInProgressCount",
+                "created",
+                "lastModified",
+            )
+        }
+        session = self.use_session(
+            FakeResponse(
+                {
+                    "content": [raw],
+                    "totalElements": 9,
+                    "page": 3,
+                    "size": 20,
+                }
+            )
+        )
+        search = "  " + "x" * 120 + "  "
+        result = self.b.route(
+            "/library/series",
+            json.dumps(
+                {"root": "Books", "page": 2, "size": 60, "search": search}
+            ).encode(),
+        )
+        self.assertFalse(session.trust_env)
+        self.assertEqual(session.headers, {"X-API-Key": "secret"})
+        self.assertEqual(len(session.calls), 1)
+        method, url, kwargs = session.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(url, "http://komga.test/api/v1/series")
+        self.assertEqual(
+            kwargs["params"],
+            {
+                "library_id": "lib-books",
+                "page": 2,
+                "size": 60,
+                "sort": "created,desc",
+                "search": "x" * 100,
+            },
+        )
+        self.assertEqual(kwargs["timeout"], 12)
+        self.assertFalse(kwargs["allow_redirects"])
+        self.assertEqual(
+            result,
+            {
+                "content": [expected],
+                "totalElements": 9,
+                "page": 3,
+                "size": 20,
+            },
+        )
+
+    def test_library_series_defaults_and_validation(self):
+        responses = [
+            FakeResponse(
+                {"content": [], "totalElements": 0, "page": 0, "size": 24}
+            )
+            for _ in range(2)
+        ]
+        session = self.use_session(*responses)
+        self.b.route("/library/series", b'{"root":"Books"}')
+        self.b.route(
+            "/library/series",
+            json.dumps({"root": "Books", "search": "   "}).encode(),
+        )
+        for _, _, kwargs in session.calls:
+            self.assertEqual(
+                kwargs["params"],
+                {
+                    "library_id": "lib-books",
+                    "page": 0,
+                    "size": 24,
+                    "sort": "created,desc",
+                },
+            )
+        for body in (
+            {"root": "Other"},
+            {"root": "Books", "page": -1},
+            {"root": "Books", "size": 0},
+            {"root": "Books", "size": 61},
+        ):
+            with self.assertRaises(ValueError):
+                self.b.route("/library/series", json.dumps(body).encode())
+
+    def test_library_series_detail(self):
+        raw_series = {
+            "id": "series_01-A",
+            "name": "Series A",
+            "booksCount": 2,
+            "booksReadCount": 1,
+            "booksUnreadCount": 1,
+            "booksInProgressCount": 0,
+            "created": "2026-01-01T00:00:00Z",
+            "lastModified": "2026-01-02T00:00:00Z",
+            "metadata": {
+                "title": "Title",
+                "summary": "Summary",
+                "authors": [{"name": "Author", "role": "writer"}],
+                "publisher": "ignored",
+            },
+            "libraryId": "ignored",
+        }
+        raw_books = [
+            {
+                "id": "book-1",
+                "name": "Chapter 1",
+                "number": 1,
+                "created": "2026-01-03T00:00:00Z",
+                "lastModified": "2026-01-04T00:00:00Z",
+                "media": {
+                    "pagesCount": 24,
+                    "mediaType": "application/zip",
+                    "status": "READY",
+                    "bitrate": 123,
+                },
+                "readProgress": {
+                    "page": 5,
+                    "completed": True,
+                    "readDate": "2026-01-05T00:00:00Z",
+                    "lastModified": "2026-01-06T00:00:00Z",
+                    "device": "ignored",
+                },
+                "seriesId": "ignored",
+            },
+            {
+                "id": "book-2",
+                "name": "Chapter 2",
+                "number": 2,
+                "created": "2026-01-07T00:00:00Z",
+                "lastModified": "2026-01-08T00:00:00Z",
+                "media": {
+                    "pagesCount": 18,
+                    "mediaType": "application/zip",
+                    "status": "READY",
+                },
+                "readProgress": None,
+                "seriesId": "ignored",
+            },
+        ]
+        session = self.use_session(
+            FakeResponse(raw_series), FakeResponse(raw_books)
+        )
+        result = self.b.route("/library/series/series_01-A", b"")
+        self.assertEqual(
+            result,
+            {
+                "series": {
+                    "id": "series_01-A",
+                    "name": "Series A",
+                    "booksCount": 2,
+                    "booksReadCount": 1,
+                    "booksUnreadCount": 1,
+                    "booksInProgressCount": 0,
+                    "created": "2026-01-01T00:00:00Z",
+                    "lastModified": "2026-01-02T00:00:00Z",
+                    "metadata": {
+                        "title": "Title",
+                        "summary": "Summary",
+                        "authors": [{"name": "Author", "role": "writer"}],
+                    },
+                },
+                "books": [
+                    {
+                        "id": "book-1",
+                        "name": "Chapter 1",
+                        "number": 1,
+                        "created": "2026-01-03T00:00:00Z",
+                        "lastModified": "2026-01-04T00:00:00Z",
+                        "media": {
+                            "pagesCount": 24,
+                            "mediaType": "application/zip",
+                            "status": "READY",
+                        },
+                        "readProgress": {
+                            "page": 5,
+                            "completed": True,
+                            "readDate": "2026-01-05T00:00:00Z",
+                            "lastModified": "2026-01-06T00:00:00Z",
+                        },
+                    },
+                    {
+                        "id": "book-2",
+                        "name": "Chapter 2",
+                        "number": 2,
+                        "created": "2026-01-07T00:00:00Z",
+                        "lastModified": "2026-01-08T00:00:00Z",
+                        "media": {
+                            "pagesCount": 18,
+                            "mediaType": "application/zip",
+                            "status": "READY",
+                        },
+                        "readProgress": None,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(
+            session.calls[0],
+            (
+                "GET",
+                "http://komga.test/api/v1/series/series_01-A",
+                {"timeout": 12, "allow_redirects": False},
+            ),
+        )
+        self.assertEqual(
+            session.calls[1],
+            (
+                "GET",
+                "http://komga.test/api/v1/series/series_01-A/books"
+                "?unpaged=true&sort=number,asc",
+                {"timeout": 12, "allow_redirects": False},
+            ),
+        )
+
+    def test_library_images(self):
+        session = self.use_session(
+            FakeResponse(content=self.image),
+            FakeResponse(content=self.image),
+            FakeResponse(content=self.image),
+        )
+        expected = (self.image, "image/png")
+        self.assertEqual(
+            self.b.route("/library/series/series-1/thumbnail", b""), expected
+        )
+        self.assertEqual(
+            self.b.route("/library/books/book-1/thumbnail", b""), expected
+        )
+        self.assertEqual(
+            self.b.route("/library/books/book-1/pages/12", b""), expected
+        )
+        self.assertEqual(
+            [call[1] for call in session.calls],
+            [
+                "http://komga.test/api/v1/series/series-1/thumbnail",
+                "http://komga.test/api/v1/books/book-1/thumbnail",
+                "http://komga.test/api/v1/books/book-1/pages/12",
+            ],
+        )
+        for _, _, kwargs in session.calls:
+            self.assertEqual(
+                kwargs, {"timeout": 12, "allow_redirects": False}
+            )
+        for path in (
+            "/library/books/book-1/pages/0",
+            "/library/books/book-1/pages/100000",
+            "/library/series/bad.id/thumbnail",
+        ):
+            with self.assertRaises(ValueError):
+                self.b.route(path, b"")
+
+    def test_library_progress(self):
+        session = self.use_session(
+            FakeResponse(status_code=204),
+            FakeResponse(status_code=200),
+            FakeResponse(status_code=204),
+        )
+        result = self.b.route(
+            "/library/progress/book-1",
+            json.dumps({"page": 7, "completed": True}).encode(),
+        )
+        self.assertEqual(result, {"state": "saved"})
+        method, url, kwargs = session.calls[0]
+        self.assertEqual(method, "PATCH")
+        self.assertEqual(
+            url, "http://komga.test/api/v1/books/book-1/read-progress"
+        )
+        self.assertEqual(kwargs["json"], {"page": 7, "completed": True})
+        self.assertEqual(kwargs["timeout"], 12)
+        self.assertFalse(kwargs["allow_redirects"])
+        self.b.route(
+            "/library/progress/book-1",
+            json.dumps({"page": 2}).encode(),
+        )
+        self.assertEqual(session.calls[1][2]["json"], {"page": 2})
+        self.b.route(
+            "/library/progress/book-1",
+            json.dumps({"completed": False}).encode(),
+        )
+        self.assertEqual(session.calls[2][2]["json"], {"completed": False})
+        for body in (
+            {},
+            {"page": 0},
+            {"page": True},
+            {"page": "1"},
+            {"completed": 1},
+            {"completed": None},
+        ):
+            with self.assertRaises(ValueError):
+                self.b.route(
+                    "/library/progress/book-1", json.dumps(body).encode()
+                )
+        with self.assertRaises(ValueError):
+            self.b.route("/library/progress/bad.id", b"{}")
+
+    def test_library_komga_errors(self):
+        session = self.use_session(
+            FakeResponse(status_code=404),
+            FakeResponse(status_code=403),
+        )
+        with self.assertRaises(ValueError):
+            self.b.route("/library/series/series-1/thumbnail", b"")
+        with self.assertRaises(ValueError):
+            self.b.route(
+                "/library/progress/book-1",
+                json.dumps({"page": 1}).encode(),
+            )
+        self.assertEqual(len(session.calls), 2)
+
+    def test_handler_binary_response(self):
+        self.use_session(FakeResponse(content=self.image))
+        handler = RecordingHandler(
+            self.b.TOKEN, "/library/series/series-1/thumbnail"
+        )
+        self.b.Handler.do_POST(handler)
+        self.assertEqual(
+            handler.sent,
+            [
+                ("status", 200),
+                ("Content-Type", "image/png"),
+                ("Content-Length", str(len(self.image))),
+            ],
+        )
+        self.assertEqual(handler.wfile.getvalue(), self.image)
+
+    def test_handler_komga_error_is_json(self):
+        self.use_session(FakeResponse(status_code=404))
+        handler = RecordingHandler(
+            self.b.TOKEN, "/library/series/series-1/thumbnail"
+        )
+        self.b.Handler.do_POST(handler)
+        self.assertEqual(handler.sent[0], ("status", 400))
+        self.assertIn(("Content-Type", "application/json"), handler.sent)
+        self.assertIn("error", json.loads(handler.wfile.getvalue().decode()))

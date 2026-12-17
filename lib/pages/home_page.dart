@@ -16,6 +16,7 @@ import 'package:venera/pages/downloading_page.dart';
 import 'package:venera/pages/follow_updates_page.dart';
 import 'package:venera/pages/history_page.dart';
 import 'package:venera/pages/image_favorites_page/image_favorites_page.dart';
+import 'package:venera/pages/library_page.dart';
 import 'package:venera/pages/search_page.dart';
 import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/import_comic.dart';
@@ -1199,18 +1200,51 @@ class _ServerCard extends StatelessWidget {
                       onPressed: Nas.configure,
                       icon: const Icon(Icons.tune),
                     ),
-                    IconButton(
-                      tooltip: '下载队列和记录',
-                      onPressed: () =>
-                          showPopUpWidget(context, const DownloadingPage()),
-                      icon: Badge.count(
-                        count: LocalManager().downloadingTasks.length,
-                        isLabelVisible: first != null,
-                        child: const Icon(Icons.download_outlined),
-                      ),
-                    ),
                   ],
                 ),
+                if (!add)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8, right: 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: () =>
+                                context.to(() => const LibraryPage()),
+                            icon: const Icon(
+                              Icons.local_library_outlined,
+                              size: 18,
+                            ),
+                            label: const Text('打开漫画库'),
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: () => showPopUpWidget(
+                              context,
+                              const DownloadingPage(),
+                            ),
+                            icon: Badge.count(
+                              count: LocalManager().downloadingTasks.length,
+                              isLabelVisible: first != null,
+                              child: const Icon(
+                                Icons.download_outlined,
+                                size: 18,
+                              ),
+                            ),
+                            label: const Text('下载队列'),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 if (first != null)
                   ListenableBuilder(
                     listenable: first,
