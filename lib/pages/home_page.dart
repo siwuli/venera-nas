@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:venera/network/nas.dart';
+import 'package:venera/network/nas_library.dart';
 import 'package:flutter/material.dart';
 import 'package:sliver_tools/sliver_tools.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
+import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/consts.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
@@ -247,6 +251,8 @@ class _HistoryState extends State<_History> {
     count = HistoryManager().count();
     HistoryManager().addListener(onHistoryChange);
     super.initState();
+    NasLibrary.migrateHistories();
+    unawaited(NasLibrary.maybeRefreshIndex());
   }
 
   @override
@@ -309,15 +315,25 @@ class _HistoryState extends State<_History> {
                         comic: history[index],
                         heroID: heroID,
                         onTap: () {
-                          context.to(
-                            () => ComicPage(
-                              id: history[index].id,
-                              sourceKey: history[index].type.sourceKey,
-                              cover: history[index].cover,
-                              title: history[index].title,
-                              heroID: heroID,
-                            ),
-                          );
+                          final item = history[index];
+                          if (item.type == ComicType.nasLibrary) {
+                            context.to(
+                              () => LibrarySeriesPage(
+                                seriesId: item.id,
+                                title: item.title,
+                              ),
+                            );
+                          } else {
+                            context.to(
+                              () => ComicPage(
+                                id: item.id,
+                                sourceKey: item.type.sourceKey,
+                                cover: item.cover,
+                                title: item.title,
+                                heroID: heroID,
+                              ),
+                            );
+                          }
                         },
                       ).paddingHorizontal(8).paddingVertical(2);
                     },

@@ -9,9 +9,16 @@ import 'package:venera/network/nas.dart';
 /// live in the configured NAS / Komga library.
 class NasLibrary {
   static const String sourceKey = 'nas_library';
+  static const String _indexKey = 'nasLibraryIndex';
+  static const String _namesKey = 'nasLibraryNames';
+  static const String _indexAtKey = 'nasLibraryIndexAt';
 
   static final _pagePattern = RegExp(r'^nas://book/([^/]+)/page/(\d+)$');
   static final _coverPattern = RegExp(r'^nas://series/(.+)$');
+  static final _jmSeriesPattern = RegExp(r'^JM(\d+)-');
+
+  static bool _migrating = false;
+  static bool _indexing = false;
 
   static String coverUrl(String seriesId) =>
       'nas://series/${Uri.encodeComponent(seriesId)}';
@@ -31,6 +38,257 @@ class NasLibrary {
   static String? parseSeriesId(String cover) {
     final match = _coverPattern.firstMatch(cover);
     return match == null ? null : Uri.decodeComponent(match.group(1)!);
+  }
+
+  /// Map a library folder such as `JM1445889-...` back to the online source
+  /// identity so reading the library copy and the source share one history
+  /// record instead of creating two.
+  static ({String sourceKey, String id})? originOfName(String name) {
+    final match = _jmSeriesPattern.firstMatch(name);
+    if (match == null) return null;
+    return (sourceKey: 'jm', id: match.group(1)!);
+  }
+
+  static String _originIndexKey(String sourceKey, String id) =>
+      '$sourceKey:$id';
+
+  static String _titleWithoutPrefix(String name, String id) {
+    final prefix = 'JM$id-';
+    if (!name.startsWith(prefix)) return name;
+    final rest = name.substring(prefix.length).trim();
+    return rest.isEmpty ? name : rest;
+  }
+
+  /// Remember which Komga series corresponds to an online source comic.
+  static void indexSeries(Iterable<LibrarySeries> series) {
+    try {
+      final raw = appdata.implicitData[_indexKey];
+      final index = raw is Map
+          ? Map<String, dynamic>.from(raw)
+          : <String, dynamic>{};
+      final namesRaw = appdata.implicitData[_namesKey];
+      final names = namesRaw is Map
+          ? Map<String, dynamic>.from(namesRaw)
+          : <String, dynamic>{};
+      var changed = false;
+      for (final item in series) {
+        final origin = originOfName(item.name);
+        if (origin != null) {
+          final key = _originIndexKey(origin.sourceKey, origin.id);
+          if (index[key] != item.id) {
+            index[key] = item.id;
+            changed = true;
+          }
+        }
+        if (item.id.isNotEmpty &&
+            item.name.isNotEmpty &&
+            names[item.id] != item.name) {
+          names[item.id] = item.name;
+          changed = true;
+        }
+      }
+      if (changed) {
+        appdata.implicitData[_indexKey] = index;
+        appdata.implicitData[_namesKey] = names;
+        appdata.writeImplicitData();
+      }
+    } catch (_) {}
+  }
+
+  /// Komga series ID for an online source identity, or null when the comic is
+  /// not in the configured library.
+  static String? seriesIdForSource(String sourceKey, String id) {
+    if (sourceKey == NasLibrary.sourceKey) return id;
+    try {
+      final raw = appdata.implicitData[_indexKey];
+      if (raw is Map) {
+        final value = raw[_originIndexKey(sourceKey, id)];
+        if (value is String && value.isNotEmpty) return value;
+      }
+    } catch (_) {}
+    try {
+      final raw = appdata.implicitData['nasLibraryCache'];
+      if (raw is Map) {
+        for (final entry in raw.entries) {
+          final value = entry.value;
+          if (value is! Map) continue;
+          final name = value['name'];
+          if (name is! String) continue;
+          final origin = originOfName(name);
+          if (origin != null &&
+              origin.sourceKey == sourceKey &&
+              origin.id == id) {
+            return entry.key.toString();
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Komga series ID for a history entry, or null when the comic is not in
+  /// the configured library.
+  static String? seriesIdForHistory(History history) {
+    if (history.type == ComicType.nasLibrary) return history.id;
+    return seriesIdForSource(history.sourceKey, history.id);
+  }
+
+  static String? seriesNameForId(String seriesId) {
+    try {
+      final raw = appdata.implicitData[_namesKey];
+      if (raw is Map) {
+        final name = raw[seriesId];
+        if (name is String && name.isNotEmpty) return name;
+      }
+    } catch (_) {}
+    return cachedSeries(seriesId)?.series.name;
+  }
+
+  /// Look up a library series for an online source comic. JM folder names
+  /// contain the album ID, so `JM1445889-...` can be found from a `jm:1445889`
+  /// detail page even if the library page has never been opened.
+  static Future<String?> findSeriesForSource({
+    required String sourceKey,
+    required String id,
+  }) async {
+    final cached = seriesIdForSource(sourceKey, id);
+    if (cached != null) return cached;
+    if (sourceKey != 'jm') return null;
+    final server = Nas.current;
+    if (server == null) return null;
+    final keyword = 'JM$id-';
+    try {
+      Map<String, String> roots;
+      try {
+        roots = await server.libraries();
+      } catch (_) {
+        final saved =
+            appdata.implicitData['nasLibraryRoot'] ??
+            appdata.implicitData['nasRoot'];
+        if (saved is! String || saved.isEmpty) return null;
+        roots = {saved: ''};
+      }
+      final saved =
+          appdata.implicitData['nasLibraryRoot'] ??
+          appdata.implicitData['nasRoot'];
+      final ordered = <String>[];
+      if (saved is String && roots.containsKey(saved)) ordered.add(saved);
+      for (final root in roots.keys) {
+        if (!ordered.contains(root)) ordered.add(root);
+      }
+      for (final root in ordered) {
+        try {
+          final res = await server.listSeries(
+            root,
+            page: 0,
+            size: 30,
+            search: keyword,
+          );
+          for (final item in res.items) {
+            final origin = originOfName(item.name);
+            if (origin != null &&
+                origin.sourceKey == sourceKey &&
+                origin.id == id) {
+              indexSeries([item]);
+              return item.id;
+            }
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Scan the configured libraries occasionally and remember all JM series
+  /// names. This lets history entries know a local library copy exists even
+  /// when the original JM server is currently unreachable.
+  static Future<void> maybeRefreshIndex({bool force = false}) async {
+    if (_indexing) return;
+    if (!force) {
+      final at = appdata.implicitData[_indexAtKey];
+      if (at is int &&
+          DateTime.now().millisecondsSinceEpoch - at <
+              const Duration(minutes: 10).inMilliseconds) {
+        return;
+      }
+    }
+    final server = Nas.current;
+    if (server == null) return;
+    _indexing = true;
+    try {
+      final roots = await server.libraries();
+      for (final root in roots.keys) {
+        for (var page = 0; page < 20; page++) {
+          final res = await server.listSeries(root, page: page, size: 60);
+          indexSeries(res.items);
+          if (res.items.length < 60 || (page + 1) * 60 >= res.total) break;
+        }
+      }
+      appdata.implicitData[_indexAtKey] = DateTime.now().millisecondsSinceEpoch;
+      appdata.writeImplicitData();
+      migrateHistories();
+    } catch (_) {
+      // Keep the existing index when the library server is unavailable.
+    } finally {
+      _indexing = false;
+    }
+  }
+
+  /// Load and cache series metadata, falling back to the last cached copy when
+  /// the server is temporarily unreachable.
+  static Future<({LibrarySeries series, List<LibraryBook> books})?>
+  ensureSeries(String seriesId) async {
+    final server = Nas.current;
+    if (server != null) {
+      try {
+        final detail = await server.seriesDetail(seriesId);
+        cacheSeries(detail.series, detail.books);
+        return detail;
+      } catch (_) {}
+    }
+    return cachedSeries(seriesId);
+  }
+
+  /// Find the library book corresponding to a chapter of an online source
+  /// comic. Downloads record `number = chapterIndex + 1` in ComicInfo.xml, so
+  /// book numbers stay aligned even when only some chapters were downloaded.
+  static LibraryBook? bookForChapter(
+    List<LibraryBook> books,
+    int chapter, [
+    ComicChapters? chapters,
+  ]) {
+    if (books.isEmpty || chapter < 1) return null;
+    for (final book in books) {
+      if (book.number == chapter) return book;
+    }
+    final chapterId = chapters?.ids.elementAtOrNull(chapter - 1);
+    if (chapterId != null) {
+      for (final book in books) {
+        if (book.name == chapterId || book.nameLabel == chapterId) return book;
+      }
+    }
+    if (books.every((book) => book.number <= 0) && chapter <= books.length) {
+      return books[chapter - 1];
+    }
+    if (books.length == 1 && chapter == 1) return books.first;
+    return null;
+  }
+
+  /// Resolve the downloaded library book for a chapter while reading an
+  /// online source comic. Returns null when no library copy exists for it, in
+  /// which case the reader falls back to loading pages from the source.
+  static Future<LibraryBook?> bookForSourceChapter({
+    required String sourceKey,
+    required String cid,
+    required int chapter,
+    ComicChapters? chapters,
+  }) async {
+    if (sourceKey == NasLibrary.sourceKey || sourceKey == 'local') return null;
+    final seriesId = await findSeriesForSource(sourceKey: sourceKey, id: cid);
+    if (seriesId == null) return null;
+    final detail = await ensureSeries(seriesId);
+    if (detail == null) return null;
+    return bookForChapter(detail.books, chapter, chapters);
   }
 
   static ComicChapters chaptersOf(List<LibraryBook> books) =>
@@ -54,6 +312,88 @@ class NasLibrary {
       'readEpisode': <String>[],
       'max_page': null,
     });
+  }
+
+  /// Identity (id + type) of the history record shared by a library series
+  /// and its online source. `JM1445889-...` maps to the `jm` record 1445889,
+  /// so the same comic never produces two history entries.
+  static ({String id, ComicType type}) historyIdentityOf(LibrarySeries series) {
+    final origin = originOfName(series.name);
+    if (origin != null) {
+      return (id: origin.id, type: ComicType.fromKey(origin.sourceKey));
+    }
+    return (id: series.id, type: ComicType.nasLibrary);
+  }
+
+  /// History record used when reading a library series. Reuses the online
+  /// source's existing record when there is one; otherwise creates a new
+  /// record under the shared identity.
+  static History historyFor(LibrarySeries series, {int ep = 0, int page = 0}) {
+    final identity = historyIdentityOf(series);
+    final existing = HistoryManager().find(identity.id, identity.type);
+    if (existing != null) return existing;
+    final origin = originOfName(series.name);
+    if (origin != null) {
+      return History.fromMap({
+        'type': identity.type.value,
+        'time': DateTime.now().millisecondsSinceEpoch,
+        'title': _titleWithoutPrefix(series.name, origin.id),
+        'subtitle': series.authors,
+        'cover': coverUrl(series.id),
+        'ep': ep,
+        'page': page,
+        'id': identity.id,
+        'readEpisode': <String>[],
+        'max_page': null,
+      });
+    }
+    return historyOf(series, ep: ep, page: page);
+  }
+
+  /// Fold legacy `nas_library` history entries into the matching online
+  /// source entry, so older installs do not keep a duplicate record.
+  static void migrateHistories() {
+    if (_migrating) return;
+    _migrating = true;
+    try {
+      final manager = HistoryManager();
+      for (final entry in manager.getAll()) {
+        if (entry.type != ComicType.nasLibrary) continue;
+        final cached = cachedSeries(entry.id);
+        final name = cached?.series.name ?? seriesNameForId(entry.id);
+        if (name == null) continue;
+        final origin = originOfName(name);
+        if (origin == null) continue;
+        final type = ComicType.fromKey(origin.sourceKey);
+        final existing = manager.find(origin.id, type);
+        if (existing == null || existing.time.isBefore(entry.time)) {
+          final merged = History.fromMap({
+            'type': type.value,
+            'time': entry.time.millisecondsSinceEpoch,
+            'title': existing != null && existing.title.isNotEmpty
+                ? existing.title
+                : _titleWithoutPrefix(name, origin.id),
+            'subtitle': existing != null && existing.subtitle.isNotEmpty
+                ? existing.subtitle
+                : (cached?.series.authors ?? ''),
+            'cover': existing != null && existing.cover.isNotEmpty
+                ? existing.cover
+                : coverUrl(entry.id),
+            'ep': entry.ep,
+            'page': entry.page,
+            'id': origin.id,
+            'readEpisode': entry.readEpisode.toList(),
+            'max_page': entry.maxPage,
+          });
+          merged.group = entry.group;
+          manager.addHistory(merged);
+        }
+        manager.remove(entry.id, ComicType.nasLibrary);
+      }
+    } catch (_) {
+    } finally {
+      _migrating = false;
+    }
   }
 
   /// Reload title and cover of a history entry from the server.
@@ -106,6 +446,7 @@ class NasLibrary {
       appdata.implicitData['nasLibraryCache'] = cache;
       appdata.writeImplicitData();
     } catch (_) {}
+    indexSeries([series]);
   }
 
   static ({LibrarySeries series, List<LibraryBook> books})? cachedSeries(

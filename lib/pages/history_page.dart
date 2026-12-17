@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
@@ -5,6 +7,8 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/history.dart';
 import 'package:venera/network/nas_library.dart';
+import 'package:venera/pages/comic_details_page/comic_page.dart';
+import 'package:venera/pages/library_page.dart';
 import 'package:venera/utils/translations.dart';
 
 class HistoryPage extends StatefulWidget {
@@ -19,6 +23,8 @@ class _HistoryPageState extends State<HistoryPage> {
   void initState() {
     HistoryManager().addListener(onUpdate);
     super.initState();
+    NasLibrary.migrateHistories();
+    unawaited(NasLibrary.maybeRefreshIndex());
   }
 
   @override
@@ -281,8 +287,31 @@ class _HistoryPageState extends State<HistoryPage> {
                         }
                       });
                     }
-                  : null,
+                  : (c, heroID) {
+                      final history = c as History;
+                      if (history.type == ComicType.nasLibrary) {
+                        context.to(
+                          () => LibrarySeriesPage(
+                            seriesId: history.id,
+                            title: history.title,
+                          ),
+                        );
+                      } else {
+                        context.to(
+                          () => ComicPage(
+                            id: history.id,
+                            sourceKey: history.type.sourceKey,
+                            cover: history.cover,
+                            title: history.title,
+                            heroID: heroID,
+                          ),
+                        );
+                      }
+                    },
               badgeBuilder: (c) {
+                if (c is History && NasLibrary.seriesIdForHistory(c) != null) {
+                  return '漫画库';
+                }
                 if (c.sourceKey == NasLibrary.sourceKey) return '漫画库';
                 return ComicSource.find(c.sourceKey)?.name;
               },

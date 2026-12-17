@@ -5,6 +5,8 @@ abstract mixin class _ComicPageActions {
 
   ComicDetails get comic;
 
+  Set<int> get downloadedChapterIndexes;
+
   ComicSource get comicSource => ComicSource.find(comic.sourceKey)!;
 
   History? get history;
@@ -139,12 +141,13 @@ abstract mixin class _ComicPageActions {
     List<String>? chosen;
     if (comic.chapters != null) {
       List<int>? selected;
+      final downloaded = downloadedChapterIndexes.toList()..sort();
       await showSideBar(
         App.rootContext,
         _SelectDownloadChapter(
           comic.chapters!.titles.toList(),
           (v) => selected = v,
-          const [],
+          downloaded,
         ),
       );
       if (selected == null || selected!.isEmpty) return;
@@ -152,8 +155,10 @@ abstract mixin class _ComicPageActions {
     }
     final folder = Nas.seriesTitle(comicSource, comic.id, comic.title);
     final path = await Nas.choose(App.rootContext, title: folder);
-    if (path == null || LocalManager().isDownloading(comic.id, comic.comicType))
+    if (path == null ||
+        LocalManager().isDownloading(comic.id, comic.comicType)) {
       return;
+    }
     LocalManager().addTask(
       NasTask(
         comicSource,

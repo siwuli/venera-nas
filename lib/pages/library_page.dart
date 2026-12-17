@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_type.dart';
-import 'package:venera/foundation/history.dart';
 import 'package:venera/foundation/image_provider/library_image_provider.dart';
 import 'package:venera/network/library_models.dart';
 import 'package:venera/network/nas.dart';
@@ -107,6 +106,7 @@ class _LibraryPageState extends State<LibraryPage> {
         search: _search.text,
       );
       if (!mounted || gen != _generation) return;
+      NasLibrary.indexSeries(res.items);
       setState(() {
         _items
           ..clear()
@@ -139,6 +139,7 @@ class _LibraryPageState extends State<LibraryPage> {
         search: _search.text,
       );
       if (!mounted || gen != _generation) return;
+      NasLibrary.indexSeries(res.items);
       setState(() {
         _items.addAll(res.items);
         _total = res.total;
@@ -485,9 +486,7 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     final index = _books.indexWhere((b) => b.id == book.id);
     final ep = (index < 0 ? 0 : index) + 1;
     final initialPage = book.hasProgress ? book.resumePage : 1;
-    final entry =
-        HistoryManager().find(series.id, ComicType.nasLibrary) ??
-        NasLibrary.historyOf(series, ep: ep, page: initialPage);
+    final entry = NasLibrary.historyFor(series, ep: ep, page: initialPage);
     await context.to(
       () => Reader(
         type: ComicType.nasLibrary,

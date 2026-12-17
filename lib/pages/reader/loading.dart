@@ -59,9 +59,11 @@ class _ReaderWithLoadingState
         }
         final series = detail.series;
         final books = detail.books;
-        final history = HistoryManager().find(widget.id, ComicType.nasLibrary);
-        var ep = history?.ep ?? 0;
-        var page = history?.page ?? 0;
+        final identity = NasLibrary.historyIdentityOf(series);
+        final existing = HistoryManager().find(identity.id, identity.type);
+        final history = existing ?? NasLibrary.historyFor(series);
+        var ep = history.ep;
+        var page = history.page;
         // Prefer newer progress coming from Komga (e.g. read in the web UI).
         DateTime? latest;
         for (var i = 0; i < books.length; i++) {
@@ -69,16 +71,15 @@ class _ReaderWithLoadingState
           if (!book.hasProgress) continue;
           final readDate = DateTime.tryParse(book.readDate ?? '');
           if (readDate == null) continue;
-          if (history != null && !readDate.isAfter(history.time)) continue;
+          if (existing != null && !readDate.isAfter(existing.time)) continue;
           if (latest == null || readDate.isAfter(latest)) {
             latest = readDate;
             ep = i + 1;
             page = book.resumePage;
           }
         }
-        final merged =
-            history ?? NasLibrary.historyOf(series, ep: ep, page: page);
-        if (history != null && (ep != history.ep || page != history.page)) {
+        final merged = history;
+        if (ep != merged.ep || page != merged.page) {
           merged.ep = ep;
           merged.page = page;
         }

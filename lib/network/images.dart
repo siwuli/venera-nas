@@ -19,7 +19,8 @@ abstract class ImageDownloader {
     String? cid,
   ]) async* {
     final cacheKey = "$url@$sourceKey${cid != null ? '@$cid' : ''}";
-    if (sourceKey == NasLibrary.sourceKey) {
+    final libraryCover = NasLibrary.parseSeriesId(url);
+    if (sourceKey == NasLibrary.sourceKey || libraryCover != null) {
       final cache = await CacheManager().findCache(cacheKey);
       if (cache != null) {
         final data = await cache.readAsBytes();
@@ -30,7 +31,9 @@ abstract class ImageDownloader {
         );
         return;
       }
-      final seriesId = cid ?? NasLibrary.parseSeriesId(url);
+      final seriesId = sourceKey == NasLibrary.sourceKey
+          ? (cid ?? libraryCover)
+          : libraryCover;
       final data = seriesId == null
           ? null
           : await Nas.current?.seriesThumbnail(seriesId);
@@ -180,7 +183,8 @@ abstract class ImageDownloader {
     bool server = false,
   }) async* {
     final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
-    if (sourceKey == NasLibrary.sourceKey) {
+    final libraryPage = NasLibrary.parsePageKey(imageKey);
+    if (sourceKey == NasLibrary.sourceKey || libraryPage != null) {
       final cache = server ? null : await CacheManager().findCache(cacheKey);
       if (cache != null) {
         final data = await cache.readAsBytes();
@@ -191,10 +195,13 @@ abstract class ImageDownloader {
         );
         return;
       }
-      final parsed = NasLibrary.parsePageKey(imageKey);
-      final data = parsed == null
-          ? null
-          : await Nas.current?.bookPage(parsed.bookId, parsed.page);
+      if (libraryPage == null) {
+        throw "Error: Empty response body.";
+      }
+      final data = await Nas.current?.bookPage(
+        libraryPage.bookId,
+        libraryPage.page,
+      );
       if (data == null || data.isEmpty) {
         throw "Error: Empty response body.";
       }

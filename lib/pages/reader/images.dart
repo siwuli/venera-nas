@@ -18,6 +18,7 @@ class _ReaderImagesState extends State<_ReaderImages> {
   void initState() {
     reader = context.reader;
     reader.isLoading = true;
+    reader.activeLibraryBookId = null;
     super.initState();
   }
 
@@ -38,11 +39,13 @@ class _ReaderImagesState extends State<_ReaderImages> {
   void load() async {
     if (inProgress) return;
     inProgress = true;
+    reader.activeLibraryBookId = null;
     if (reader.type == ComicType.nasLibrary) {
       try {
         final chapters = reader.widget.chapters;
         final bookId = chapters?.ids.elementAtOrNull(reader.chapter - 1);
         if (bookId == null) throw '章节不存在';
+        reader.activeLibraryBookId = bookId;
         var total = 0;
         final server = Nas.current;
         if (server != null) {
@@ -124,27 +127,67 @@ class _ReaderImagesState extends State<_ReaderImages> {
         });
       }
     } else {
-      var cp = reader.widget.chapters?.ids.elementAtOrNull(reader.chapter - 1);
-      var res = await reader.type.comicSource!.loadComicPages!(
-        reader.widget.cid,
-        cp,
-      );
-      if (res.error) {
-        setState(() {
-          error = res.errorMessage;
-          reader.isLoading = false;
-          inProgress = false;
-        });
-      } else {
-        setState(() {
-          reader.images = res.data;
-          reader.isLoading = false;
-          inProgress = false;
-          _handleJumpToLastPage();
-          Future.microtask(() {
-            reader.updateHistory();
+      var loadedFromLibrary = false;
+      // When an online source comic has been downloaded to the server library,
+      // read the matching chapter from Komga just like Venera reads a locally
+      // downloaded chapter, while keeping the source's chapter list and
+      // history identity.
+      try {
+        final book = await NasLibrary.bookForSourceChapter(
+          sourceKey: reader.type.sourceKey,
+          cid: reader.cid,
+          chapter: reader.chapter,
+          chapters: reader.widget.chapters,
+        );
+        if (book != null) {
+          var total = book.pages;
+          if (total <= 0) total = reader.history?.maxPage ?? 0;
+          if (total > 0) {
+            reader.activeLibraryBookId = book.id;
+            final images = List<String>.generate(
+              total,
+              (i) => NasLibrary.pageKey(book.id, i + 1),
+            );
+            setState(() {
+              reader.images = images;
+              reader.isLoading = false;
+              inProgress = false;
+              _handleJumpToLastPage();
+              Future.microtask(() {
+                reader.updateHistory();
+              });
+            });
+            loadedFromLibrary = true;
+          }
+        }
+      } catch (_) {
+        // Fall back to the online source below.
+      }
+      if (!loadedFromLibrary) {
+        var cp = reader.widget.chapters?.ids.elementAtOrNull(
+          reader.chapter - 1,
+        );
+        var res = await reader.type.comicSource!.loadComicPages!(
+          reader.widget.cid,
+          cp,
+        );
+        if (res.error) {
+          setState(() {
+            error = res.errorMessage;
+            reader.isLoading = false;
+            inProgress = false;
           });
-        });
+        } else {
+          setState(() {
+            reader.images = res.data;
+            reader.isLoading = false;
+            inProgress = false;
+            _handleJumpToLastPage();
+            Future.microtask(() {
+              reader.updateHistory();
+            });
+          });
+        }
       }
     }
     context.readerScaffold.update();

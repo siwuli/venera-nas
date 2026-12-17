@@ -175,6 +175,10 @@ class _ReaderState extends State<Reader>
   @override
   List<String>? images;
 
+  /// Komga book currently being read when an online source comic is served
+  /// from the server library. Used to report reading progress back to Komga.
+  String? activeLibraryBookId;
+
   @override
   late ReaderMode mode;
 
@@ -364,21 +368,21 @@ class _ReaderState extends State<Reader>
         history!.ep = chapter;
       }
       history!.time = DateTime.now();
+      final libraryBookId = type == ComicType.nasLibrary
+          ? widget.chapters?.ids.elementAtOrNull(chapter - 1)
+          : activeLibraryBookId;
       _updateHistoryTimer?.cancel();
       _updateHistoryTimer = Timer(const Duration(seconds: 1), () {
         HistoryManager().addHistoryAsync(history!);
-        if (type == ComicType.nasLibrary) {
-          final bookId = widget.chapters?.ids.elementAtOrNull(chapter - 1);
-          final total = images?.length ?? 0;
-          if (bookId != null && total > 0) {
-            final p = history!.page.clamp(1, total);
-            final future = Nas.current?.updateProgress(
-              bookId,
-              page: p,
-              completed: p >= total,
-            );
-            future?.catchError((_) {});
-          }
+        final total = images?.length ?? 0;
+        if (libraryBookId != null && total > 0) {
+          final p = history!.page.clamp(1, total);
+          final future = Nas.current?.updateProgress(
+            libraryBookId,
+            page: p,
+            completed: p >= total,
+          );
+          future?.catchError((_) {});
         }
         _updateHistoryTimer = null;
       });

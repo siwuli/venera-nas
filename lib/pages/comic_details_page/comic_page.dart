@@ -1,5 +1,6 @@
 import 'package:venera/network/nas.dart';
 import 'package:venera/network/nas_library.dart';
+import 'package:venera/network/library_models.dart';
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
@@ -81,6 +82,130 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
 
   bool showFAB = false;
 
+  String? _librarySeriesId;
+
+  List<LibraryBook>? _libraryBooks;
+
+  Future<void> _loadLibraryBooks(String seriesId) async {
+    final detail = await NasLibrary.ensureSeries(seriesId);
+    if (!mounted || seriesId != _librarySeriesId) return;
+    if (detail != null) {
+      setState(() {
+        _libraryBooks = detail.books;
+      });
+    }
+  }
+
+  Future<void> _resolveLibraryCopy({bool force = false}) async {
+    if (!force && _librarySeriesId != null) {
+      await _loadLibraryBooks(_librarySeriesId!);
+      return;
+    }
+    final seriesId = await NasLibrary.findSeriesForSource(
+      sourceKey: widget.sourceKey,
+      id: widget.id,
+    );
+    if (!mounted) return;
+    if (seriesId != _librarySeriesId) {
+      setState(() {
+        _librarySeriesId = seriesId;
+        _libraryBooks = null;
+      });
+    }
+    if (seriesId != null) {
+      await _loadLibraryBooks(seriesId);
+    }
+  }
+
+  Set<int> get _downloadedChapterIndexes {
+    final books = _libraryBooks;
+    if (books == null || books.isEmpty) return const {};
+    final chapters = comic.chapters;
+    final count = chapters?.length ?? 1;
+    final result = <int>{};
+    for (var i = 1; i <= count; i++) {
+      if (NasLibrary.bookForChapter(books, i, chapters) != null) {
+        result.add(i - 1);
+      }
+    }
+    return result;
+  }
+
+  int get _missingChapterCount {
+    final count = comic.chapters?.length ?? 1;
+    return count - _downloadedChapterIndexes.length;
+  }
+
+  bool get _libraryFullyDownloaded {
+    if (_librarySeriesId == null) return false;
+    // While the library detail is still loading, assume up to date to avoid
+    // flashing a download button on an already downloaded series.
+    if (_libraryBooks == null) return true;
+    return _missingChapterCount <= 0;
+  }
+
+  @override
+  Set<int> get downloadedChapterIndexes => _downloadedChapterIndexes;
+
+  void _onNasChanged() {
+    unawaited(_resolveLibraryCopy(force: true));
+    // The bridge triggers a Komga scan a few seconds after the final chapter
+    // is written, so refresh once more once that scan has likely completed.
+    Future.delayed(const Duration(seconds: 7), () {
+      if (mounted) unawaited(_resolveLibraryCopy(force: true));
+    });
+  }
+
+  Future<void> _openLibraryCopy() async {
+    final seriesId =
+        _librarySeriesId ??
+        NasLibrary.seriesIdForSource(widget.sourceKey, widget.id);
+    if (seriesId == null) return;
+    final detail = await NasLibrary.ensureSeries(seriesId);
+    if (!mounted) return;
+    if (detail == null) {
+      App.rootContext.showMessage(message: '暂时无法读取漫画库');
+      return;
+    }
+    final series = detail.series;
+    final books = detail.books;
+    if (books.isEmpty) {
+      App.rootContext.showMessage(message: '漫画库中没有可阅读的章节');
+      return;
+    }
+    final identity = NasLibrary.historyIdentityOf(series);
+    final entry =
+        HistoryManager().find(identity.id, identity.type) ??
+        NasLibrary.historyFor(series);
+    var initialChapter = 1;
+    if (entry.ep >= 1) {
+      final byNumber = books.indexWhere((b) => b.number == entry.ep);
+      if (byNumber >= 0) {
+        initialChapter = byNumber + 1;
+      } else if (entry.ep <= books.length) {
+        initialChapter = entry.ep;
+      }
+    }
+    final book = books[initialChapter - 1];
+    final initialPage = entry.page > 0 ? entry.page : book.resumePage;
+    await context.to(
+      () => Reader(
+        type: ComicType.nasLibrary,
+        cid: series.id,
+        name: entry.title.isNotEmpty ? entry.title : series.name,
+        chapters: NasLibrary.chaptersOf(books),
+        history: entry,
+        initialChapter: initialChapter,
+        initialPage: initialPage,
+        author: series.authors,
+        tags: const [],
+      ),
+    );
+    if (!mounted) return;
+    history = HistoryManager().find(identity.id, identity.type) ?? entry;
+    update();
+  }
+
   @override
   void onReadEnd() {
     history ??= HistoryManager().find(
@@ -103,12 +228,20 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
 
   @override
   Widget buildError() {
-    final isDownloaded = LocalManager().isDownloaded(
+    final localDownloaded = LocalManager().isDownloaded(
       widget.id,
       ComicType.fromKey(widget.sourceKey),
     );
+    final libraryId =
+        _librarySeriesId ??
+        NasLibrary.seriesIdForSource(widget.sourceKey, widget.id);
     Widget? action;
-    if (isDownloaded) {
+    if (libraryId != null) {
+      action = FilledButton.tonal(
+        onPressed: _openLibraryCopy,
+        child: Text("Read".tl),
+      );
+    } else if (localDownloaded) {
       action = FilledButton.tonal(
         child: Text("Read".tl),
         onPressed: () {
@@ -131,10 +264,21 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   void initState() {
     scrollController.addListener(onScroll);
     super.initState();
+    _librarySeriesId = NasLibrary.seriesIdForSource(
+      widget.sourceKey,
+      widget.id,
+    );
+    if (_librarySeriesId != null) {
+      unawaited(_loadLibraryBooks(_librarySeriesId!));
+    } else {
+      unawaited(_resolveLibraryCopy());
+    }
+    Nas.changed.addListener(_onNasChanged);
   }
 
   @override
   void dispose() {
+    Nas.changed.removeListener(_onNasChanged);
     scrollController.removeListener(onScroll);
     super.dispose();
   }
@@ -293,6 +437,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     if (comic.chapters == null) {
       isDownloaded = LocalManager().isDownloaded(comic.id, comic.comicType, 0);
     }
+    unawaited(_resolveLibraryCopy());
   }
 
   Iterable<Widget> buildTitle() sync* {
@@ -375,6 +520,9 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   Widget buildActions() {
     bool isMobile = context.width < changePoint;
     bool hasHistory = history != null && (history!.ep > 1 || history!.page > 1);
+    bool hasLibrarySeries = _librarySeriesId != null;
+    bool hideDownload = isDownloaded || _libraryFullyDownloaded;
+    int missingChapters = hasLibrarySeries ? _missingChapterCount : 0;
     return SliverLazyToBoxAdapter(
       child: Column(
         children: [
@@ -396,10 +544,10 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
                   onPressed: read,
                   iconColor: context.useTextColor(Colors.orange),
                 ),
-              if (!isMobile && !isDownloaded)
+              if (!isMobile && !hideDownload)
                 _ActionButton(
                   icon: const Icon(Icons.download),
-                  text: 'Download'.tl,
+                  text: hasLibrarySeries ? '下载新章节' : 'Download'.tl,
                   onPressed: download,
                   iconColor: context.useTextColor(Colors.cyan),
                 ),
@@ -444,13 +592,19 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
           if (isMobile)
             Row(
               children: [
-                Expanded(
-                  child: FilledButton.tonal(
-                    onPressed: download,
-                    child: const Text("下载到服务器"),
+                if (!hideDownload) ...[
+                  Expanded(
+                    child: FilledButton.tonal(
+                      onPressed: download,
+                      child: Text(
+                        hasLibrarySeries
+                            ? '下载新章节${missingChapters > 0 ? ' ($missingChapters)' : ''}'
+                            : '下载到服务器',
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 16),
+                  const SizedBox(width: 16),
+                ],
                 Expanded(
                   child: hasHistory
                       ? FilledButton(
