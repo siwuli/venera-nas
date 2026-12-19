@@ -20,6 +20,7 @@ import 'package:venera/utils/translations.dart';
 import 'app.dart';
 import 'consts.dart';
 import 'history_schema.dart';
+import 'progress_writes.dart';
 
 part "image_favorites.dart";
 
@@ -89,6 +90,19 @@ class History implements Comic {
        id = model.id,
        readEpisode = readChapters ?? <String>{},
        time = time ?? DateTime.now();
+
+  History.snapshot(History item)
+    : type = item.type,
+      time = item.time,
+      title = item.title,
+      subtitle = item.subtitle,
+      cover = item.cover,
+      ep = item.ep,
+      page = item.page,
+      group = item.group,
+      id = item.id,
+      readEpisode = Set.of(item.readEpisode),
+      maxPage = item.maxPage;
 
   History.fromMap(Map<String, dynamic> map)
     : type = HistoryType(map["type"]),
@@ -240,19 +254,18 @@ class HistoryManager with ChangeNotifier {
     });
   }
 
-  bool _haveAsyncTask = false;
+  final _writes = ProgressWrites();
 
-  /// Create a isolate to add history to prevent blocking the UI thread.
-  Future<void> addHistoryAsync(History newItem) async {
-    while (_haveAsyncTask) {
-      await Future.delayed(Duration(milliseconds: 20));
-    }
+  Future<void> get pendingWrites => _writes.done;
 
-    _haveAsyncTask = true;
-    await _addHistoryAsync(_db.handle.address, newItem);
-    _haveAsyncTask = false;
-    _cacheHistory(newItem);
-    notifyListeners();
+  /// Capture the chapter before waiting for an earlier isolate to finish.
+  Future<void> addHistoryAsync(History item) {
+    final snapshot = History.snapshot(item);
+    return _writes.enqueue(() async {
+      await _addHistoryAsync(_db.handle.address, snapshot);
+      _cacheHistory(snapshot);
+      notifyListeners();
+    });
   }
 
   /// add history. if exists, update time.
