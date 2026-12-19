@@ -418,10 +418,12 @@ def book_dto(b):
 
 def komga_image(path):
     s, base = komga()
-    res = s.get(base + path, timeout=12, allow_redirects=False)
-    require(res.status_code == 200)
-    data = res.content
-    require(len(data) <= MAX)
+    with s, s.get(base + path, timeout=12, allow_redirects=False, stream=True) as res:
+        require(res.status_code == 200)
+        data = bytearray()
+        for chunk in res.iter_content(64 * 1024):
+            require(len(data) + len(chunk) <= MAX)
+            data.extend(chunk)
     return data, IMAGE_MIME[kind(data)]
 
 

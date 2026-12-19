@@ -12,17 +12,31 @@ from unittest.mock import patch
 import zipfile
 
 
-class FakeResponse:
+class Managed:
+    closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.closed = True
+
+
+class FakeResponse(Managed):
     def __init__(self, payload=None, content=b"", status_code=200):
         self.payload = payload
         self.content = content
         self.status_code = status_code
 
+    def iter_content(self, size):
+        for i in range(0, len(self.content), size):
+            yield self.content[i:i + size]
+
     def json(self):
         return self.payload
 
 
-class FakeSession:
+class FakeSession(Managed):
     def __init__(self, *responses):
         self.responses = list(responses)
         self.headers = {}
@@ -532,7 +546,7 @@ class TestBridge(unittest.TestCase):
         )
         for _, _, kwargs in session.calls:
             self.assertEqual(
-                kwargs, {"timeout": 12, "allow_redirects": False}
+                kwargs, {"timeout": 12, "allow_redirects": False, "stream": True}
             )
         for path in (
             "/library/books/book-1/pages/0",
@@ -541,6 +555,21 @@ class TestBridge(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self.b.route(path, b"")
+
+    def test_oversize_image_stops_stream_and_releases_connection(self):
+        response = FakeResponse()
+
+        def chunks(size):
+            yield b"x" * 32
+            yield b"y" * 32
+            self.fail("should stop consuming after crossing limit")
+
+        response.iter_content = chunks
+        session = self.use_session(response)
+        with patch.object(self.b, "MAX", 48), self.assertRaises(ValueError):
+            self.b.komga_image("/thumbnail")
+        self.assertTrue(response.closed)
+        self.assertTrue(session.closed)
 
     def test_library_progress(self):
         session = self.use_session(
