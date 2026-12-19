@@ -30,6 +30,7 @@ import 'package:venera/foundation/image_provider/cached_image.dart';
 import 'package:venera/foundation/image_provider/reader_image.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/progress_writes.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/network/library_models.dart';
@@ -117,7 +118,7 @@ class _ReaderState extends State<Reader>
     with _ReaderLocation, _ReaderWindow, _VolumeListener, _ImagePerPageHandler {
   @override
   void update() {
-    setState(() {});
+    if (mounted) setState(() {});
   }
 
   /// The maximum page number for images only (excluding chapter comments page).
@@ -221,6 +222,7 @@ class _ReaderState extends State<Reader>
       appdata.settings.getReaderSetting(cid, type.sourceKey, 'readerMode'),
     );
     history = widget.history;
+    _lifecycle = AppLifecycleListener(onHide: _pendingProgress.flush);
     if (!appdata.settings.getReaderSetting(
       cid,
       type.sourceKey,
@@ -259,7 +261,7 @@ class _ReaderState extends State<Reader>
 
   void setImageCacheSize() async {
     var availableRAM = await MemoryInfo.getFreePhysicalMemorySize();
-    if (availableRAM == null) return;
+    if (!mounted || availableRAM == null) return;
     int maxImageCacheSize;
     if (availableRAM < 1 << 30) {
       maxImageCacheSize = 100 << 20;
@@ -279,6 +281,8 @@ class _ReaderState extends State<Reader>
 
   @override
   void dispose() {
+    _lifecycle.dispose();
+    _pendingProgress.flush();
     if (isFullscreen) {
       fullscreen();
     }
@@ -286,9 +290,7 @@ class _ReaderState extends State<Reader>
     focusNode.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     stopVolumeEvent();
-    Future.microtask(() {
-      DataSync().onDataChanged();
-    });
+    HistoryManager().pendingWrites.then((_) => DataSync().onDataChanged());
     PaintingBinding.instance.imageCache.maximumSizeBytes = 100 << 20;
     disposeReaderWindow();
     super.dispose();
@@ -332,11 +334,20 @@ class _ReaderState extends State<Reader>
     updateHistory();
   }
 
-  /// Prevent multiple history updates in a short time.
-  /// `HistoryManager().addHistoryAsync` is a high-cost operation because it creates a new isolate.
-  Timer? _updateHistoryTimer;
+  final _pendingProgress = PendingProgress();
+  final _remoteWrites = ProgressWrites();
+  late final AppLifecycleListener _lifecycle;
+
+  @override
+  void beforeChapterChange() {
+    _pendingProgress.flush();
+    isLoading = true;
+    activeLibraryBookId = null;
+    images = null;
+  }
 
   void updateHistory() {
+    if (!mounted || isLoading || images == null || images!.isEmpty) return;
     if (history != null) {
       // page >= maxPage handles both last image page and chapter comments page
       if (page >= maxPage) {
@@ -376,20 +387,27 @@ class _ReaderState extends State<Reader>
       final libraryBookId = type == ComicType.nasLibrary
           ? widget.chapters?.ids.elementAtOrNull(chapter - 1)
           : activeLibraryBookId;
-      _updateHistoryTimer?.cancel();
-      _updateHistoryTimer = Timer(const Duration(seconds: 1), () {
-        HistoryManager().addHistoryAsync(history!);
-        final total = images?.length ?? 0;
-        if (libraryBookId != null && total > 0) {
-          final p = history!.page.clamp(1, total);
-          final future = Nas.current?.updateProgress(
-            libraryBookId,
-            page: p,
-            completed: p >= total,
-          );
-          future?.catchError((_) {});
+      final server = Nas.current;
+      final total = images!.length;
+      final position = history!.page.clamp(1, total);
+      final item = history!;
+      _pendingProgress.schedule(() {
+        HistoryManager().addHistoryAsync(item).catchError((
+          Object e,
+          StackTrace stack,
+        ) {
+          Log.error('History', e, stack);
+        });
+        if (server != null && libraryBookId != null) {
+          _remoteWrites.enqueue(() async {
+            if (server != Nas.current) return;
+            await server.updateProgress(
+              libraryBookId,
+              page: position,
+              completed: position == total,
+            );
+          }).ignore();
         }
-        _updateHistoryTimer = null;
       });
     }
   }
@@ -652,6 +670,8 @@ abstract mixin class _ReaderLocation {
 
   void onPageChanged();
 
+  void beforeChapterChange();
+
   void setPage(int page) {
     // Prevent page change during animation
     if (_animationCount > 0 && _pendingPage != null && page != _pendingPage) {
@@ -722,6 +742,7 @@ abstract mixin class _ReaderLocation {
 
   bool toChapter(int c, {bool toLastPage = false}) {
     if (_validateChapter(c) && !isLoading) {
+      if (c != chapter) beforeChapterChange();
       chapter = c;
       page = 1;
       _jumpToLastPageOnLoad = toLastPage;

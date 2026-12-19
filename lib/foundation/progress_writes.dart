@@ -12,3 +12,25 @@ class ProgressWrites {
     return pending;
   }
 }
+
+/// Coalesce page turns but let chapter changes and app suspension flush now.
+class PendingProgress {
+  PendingProgress({this.delay = const Duration(seconds: 1)});
+  final Duration delay;
+  Timer? _timer;
+  void Function()? _pending;
+
+  void schedule(void Function() write) {
+    _timer?.cancel();
+    _pending = write;
+    _timer = Timer(delay, flush);
+  }
+
+  void flush() {
+    _timer?.cancel();
+    _timer = null;
+    final write = _pending;
+    _pending = null;
+    write?.call();
+  }
+}

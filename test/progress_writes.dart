@@ -32,4 +32,25 @@ Future<void> main() async {
     failed && writes.join(',') == '1,2',
     'a failed write is reported and the next write still completes',
   );
+
+  final pending = PendingProgress(delay: Duration.zero);
+  final pages = <String>[];
+  pending.schedule(() => pages.add('A1'));
+  pending.schedule(() => pages.add('A2'));
+  pending.flush();
+  pending.schedule(() => pages.add('B1'));
+  pending.flush();
+  pending.flush();
+  await Future<void>.delayed(Duration.zero);
+  check(
+    pages.join(',') == 'A2,B1',
+    'chapter change and dispose preserve the last page exactly once',
+  );
+  pending.schedule(() => pages.add('B2'));
+  await Future<void>.delayed(Duration.zero);
+  pending.flush();
+  check(
+    pages.join(',') == 'A2,B1,B2',
+    'timer and lifecycle flush do not duplicate writes',
+  );
 }
