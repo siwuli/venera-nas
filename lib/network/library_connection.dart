@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'library_models.dart';
@@ -415,6 +416,12 @@ class LibraryConnection {
     String name,
     Stream<List<int>> book,
   ) async {
+    if (name.isEmpty ||
+        name.startsWith('.') ||
+        name.contains('/') ||
+        name.contains(r'\')) {
+      throw 'WebDAV 文件名不合法';
+    }
     String dir = '';
     for (final part in relative.split('/')) {
       if (part.isEmpty || part.startsWith('.') || part.contains('\\'))
@@ -427,7 +434,10 @@ class LibraryConnection {
     final exists = await _dav('HEAD', dest);
     if (exists == 200) return;
     if (exists != 404) throw 'WebDAV 查询失败（$exists）';
-    final tmp = '$dir/venera-${DateTime.now().microsecondsSinceEpoch}.part';
+    final nonce = Random.secure().nextInt(0x100000000);
+    final tmp =
+        '$dir/venera-${DateTime.now().microsecondsSinceEpoch}-$nonce.part';
+    var cleanup = true;
     try {
       final upload = await _dav(
         'PUT',
@@ -435,7 +445,11 @@ class LibraryConnection {
         headers: {'If-None-Match': '*', 'Content-Type': 'application/zip'},
         stream: book,
       );
-      if (![201, 204].contains(upload)) throw 'WebDAV 流式上传失败（$upload）';
+      if (![200, 201, 204].contains(upload)) {
+        // A failed precondition means this resource belongs to another writer.
+        if (upload == 412) cleanup = false;
+        throw 'WebDAV 流式上传失败（$upload）';
+      }
       final result = await _dav(
         'MOVE',
         tmp,
@@ -444,12 +458,18 @@ class LibraryConnection {
           'Overwrite': 'F',
         },
       );
+      if (result == 412 && await _dav('HEAD', dest) == 200) {
+        // A concurrent writer already published the same file.
+        return;
+      }
       if (![201, 204].contains(result)) throw 'WebDAV 完成文件失败（$result）';
-    } catch (_) {
-      try {
-        await _dav('DELETE', tmp);
-      } catch (_) {}
-      rethrow;
+      cleanup = false;
+    } finally {
+      if (cleanup) {
+        try {
+          await _dav('DELETE', tmp);
+        } catch (_) {}
+      }
     }
   }
 }
