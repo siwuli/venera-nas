@@ -18,6 +18,7 @@ void main() {
     'name': '08.cbz',
     'id': 'c',
     'number': 2,
+    'media': {'pagesCount': 15},
   });
   final partial = [five, eight];
   check(
@@ -61,6 +62,16 @@ void main() {
     missingChapterIds(List.generate(8, (i) => 'e$i'), {4, 7}).join(',') ==
         'e0,e1,e2,e3,e5,e6',
     'only missing chapters',
+  );
+  check(
+    resumeChapter(partial, 8, 100).page == 15 &&
+        resumeChapter(partial, 5, 0).page == 1,
+    'resume within the current page count after a book was replaced',
+  );
+  check(
+    sourceChapterNumber({'name': 'special', 'number': 2.5}) == 0 &&
+        sourceChapterNumber({'name': 'normal', 'sourceNumber': '3.0'}) == 3,
+    'special chapters do not collide with integer episodes',
   );
   final a = LibraryConnection({
     'url': 'https://a.invalid',

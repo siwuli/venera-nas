@@ -116,7 +116,7 @@ class LibraryBook {
   String get progressLabel {
     if (completed) return '已读完';
     if (page != null && page! >= 1 && pages > 0) {
-      return '读到第 $page / $pages 页';
+      return '读到第 $resumePage / $pages 页';
     }
     if (pages > 0) return '$pages 页';
     return '';
@@ -133,7 +133,13 @@ int sourceChapterNumber(Map<String, dynamic> book) {
   final meta = book['metadata'];
   final explicit =
       book['sourceNumber'] ?? (meta is Map ? meta['number'] : null);
-  return _toInt(file?.group(1) ?? explicit ?? book['number']);
+  final raw = file?.group(1) ?? explicit ?? book['number'];
+  // Decimal specials (e.g. 2.5) must not mark chapter 2 as downloaded.
+  final number = num.tryParse('$raw');
+  if (number == null || !number.isFinite || number <= 0 || number % 1 != 0) {
+    return 0;
+  }
+  return number.toInt();
 }
 
 LibraryBook? chapterBook(List<LibraryBook> books, int number) {
@@ -160,11 +166,13 @@ int historyChapter(List<LibraryBook> books, int position) {
   int page,
 ) {
   final found = chapterBook(books, episode);
-  if (found == null)
+  if (found == null) {
     return (position: 1, page: books.firstOrNull?.resumePage ?? 1);
+  }
+  final preferred = page > 0 ? page : found.resumePage;
   return (
     position: books.indexOf(found) + 1,
-    page: page > 0 ? page : found.resumePage,
+    page: found.pages > 0 ? preferred.clamp(1, found.pages) : 1,
   );
 }
 
