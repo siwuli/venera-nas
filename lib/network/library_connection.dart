@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'library_bytes.dart';
 import 'library_models.dart';
 
 class LibraryConnection {
@@ -342,14 +343,15 @@ class LibraryConnection {
       path,
       bytes: post ? Uint8List(0) : null,
     );
-    final builder = BytesBuilder(copy: false);
-    await for (final chunk in response.timeout(const Duration(seconds: 45))) {
-      builder.add(chunk);
-    }
-    final data = builder.takeBytes();
     final code = response.statusCode;
-    if (code == 401 || code == 403) throw '认证失败或权限不足（$code）';
-    if (code < 200 || code >= 300) throw '图片加载失败（$code）';
+    const limit = 48 * 1024 * 1024;
+    if (code < 200 || code >= 300 || response.contentLength > limit) {
+      await response.listen(null).cancel();
+      if (code == 401 || code == 403) throw '认证失败或权限不足（$code）';
+      if (code < 200 || code >= 300) throw '图片加载失败（$code）';
+      throw '图片超过 48 MiB 限制';
+    }
+    final data = await readLibraryBytes(response, limit);
     if (data.isEmpty) throw '图片为空';
     return data;
   }
