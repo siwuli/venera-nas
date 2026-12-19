@@ -242,6 +242,31 @@ class TestBridge(unittest.TestCase):
         self.assertEqual((self.series_dir / "cover.jpg").read_bytes(), old)
         self.assertFalse((self.series_dir / "cover.png").exists())
 
+    def test_do_not_publish_cover_if_archive_is_incomplete(self):
+        key = self.begin()["key"]
+        self.b.route(f"/page/{key}/0", self.image)
+        with self.assertRaises(ValueError):
+            self.b.route(f"/finish/{key}", b"")
+        self.assertFalse(self.series_dir.exists())
+        self.assertEqual(self.begin()["received"], [0])
+
+    def test_preserve_poster_with_mixed_case_extension(self):
+        self.series_dir.mkdir(parents=True)
+        poster = self.series_dir / "Poster.JPEG"
+        poster.write_bytes(b"custom")
+        self.save_pages_and_finish(self.begin()["key"])
+        self.assertEqual(poster.read_bytes(), b"custom")
+        self.assertFalse((self.series_dir / "cover.png").exists())
+
+    def test_already_imported_chapter_releases_staging(self):
+        key = self.begin()["key"]
+        _, out = self.b.book(self.m)
+        out.parent.mkdir(parents=True)
+        out.write_bytes(b"external")
+        self.assertEqual(self.begin()["state"], "done")
+        self.assertFalse((self.b.STAGE / key).exists())
+        self.assertEqual(out.read_bytes(), b"external")
+
     def test_cover_from_first_page(self):
         key = self.begin()["key"]
         self.save_pages_and_finish(key)

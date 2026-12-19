@@ -131,12 +131,9 @@ IMAGE_MIME = {
 
 
 def save_cover(d, series_dir):
-    exts = ("jpg", "png", "webp", "gif")
-    if any(
-        (series_dir / f"{stem}.{ext}").exists()
-        for stem in ("cover", "poster")
-        for ext in exts
-    ):
+    exts = ("jpg", "png", "webp", "gif", "avif")
+    # Komga libraries can already contain Poster.jpeg or user-supplied artwork.
+    if any(p.stem.casefold() in {"cover", "poster"} for p in series_dir.iterdir()):
         return
     for candidate in (d / "cover", d / "00000.page"):
         if not candidate.exists():
@@ -431,10 +428,12 @@ def komga_image(path):
 def finish(d, m):
     key, out = book(m)
     if out.exists():
+        require(out.is_file() and not out.is_symlink())
+        shutil.rmtree(d, ignore_errors=True)
         return
+    require(all((d / f"{i:05d}.page").is_file() for i in range(m["count"])))
     out.parent.mkdir(parents=True, exist_ok=True)
     target(m)
-    save_cover(d, out.parent)
     tmp = out.parent / (".venera-" + secrets.token_hex(12) + ".tmp")
     try:
         with zipfile.ZipFile(tmp, "x", compression=zipfile.ZIP_STORED) as z:
@@ -455,8 +454,15 @@ def finish(d, m):
             )
         target(m)
         tmp.chmod(0o644)
-        os.link(tmp, out)  # no partial output and no clobber
-        os.utime(out.parent, None)
+        try:
+            os.link(tmp, out)  # no partial output and no clobber
+        except FileExistsError:
+            require(out.is_file() and not out.is_symlink())
+        try:
+            save_cover(d, out.parent)
+            os.utime(out.parent, None)
+        except OSError as error:
+            logging.warning("Artwork unavailable: %s", type(error).__name__)
         shutil.rmtree(d, ignore_errors=True)
         logging.info("Completed %s (%d pages)", key[:10], m["count"])
         root = m["root"]
@@ -704,6 +710,9 @@ def route(path, b):
         cover = m.pop("cover", None)
         key, out = book(m)
         if out.exists():
+            require(out.is_file() and not out.is_symlink())
+            if (STAGE / key).is_dir():
+                shutil.rmtree(STAGE / key, ignore_errors=True)
             return dict(state="done", key=key)
         # Validate the entire replacement before touching resumable pages.
         if not C.get("direct", True):
