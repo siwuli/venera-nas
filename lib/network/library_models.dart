@@ -164,6 +164,15 @@ int sourceChapterNumber(Map<String, dynamic> book) {
   return number.toInt();
 }
 
+/// Never substitute a different chapter's last recorded page count.
+int bookPageCount(List<LibraryBook>? books, String id) {
+  if (books == null || id.isEmpty) return 0;
+  for (final book in books) {
+    if (book.id == id && book.pages > 0) return book.pages;
+  }
+  return 0;
+}
+
 LibraryBook? chapterBook(List<LibraryBook> books, int number) {
   if (number <= 0) return null;
   LibraryBook? match;

@@ -50,16 +50,8 @@ class _ReaderWithLoadingState
     if (widget.sourceKey == NasLibrary.sourceKey) {
       final server = Nas.current;
       try {
-        ({LibrarySeries series, List<LibraryBook> books})? detail;
-        if (server != null) {
-          try {
-            detail = await server.seriesDetail(widget.id);
-            NasLibrary.cacheSeries(detail.series, detail.books);
-          } catch (_) {
-            detail = null;
-          }
-        }
-        detail ??= NasLibrary.cachedSeries(widget.id);
+        final detail = await NasLibrary.ensureSeries(widget.id);
+        if (server != Nas.current) return const Res.error('服务器已切换，请重新打开漫画');
         if (detail == null) {
           return Res.error(server == null ? '请先配置下载服务器' : '暂时无法连接漫画库');
         }

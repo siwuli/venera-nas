@@ -36,159 +36,93 @@ class _ReaderImagesState extends State<_ReaderImages> {
     }
   }
 
-  void load() async {
+  Future<void> load() async {
     if (inProgress) return;
     inProgress = true;
     reader.activeLibraryBookId = null;
-    if (reader.type == ComicType.nasLibrary) {
-      try {
-        final chapters = reader.widget.chapters;
-        final bookId = chapters?.ids.elementAtOrNull(reader.chapter - 1);
-        if (bookId == null) throw '章节不存在';
-        reader.activeLibraryBookId = bookId;
-        var total = 0;
-        final server = Nas.current;
-        if (server != null) {
-          try {
-            final detail = await server.seriesDetail(reader.cid);
-            for (final book in detail.books) {
-              if (book.id == bookId) {
-                total = book.pages;
-                break;
-              }
-            }
-          } catch (_) {
-            // Fall back to the cached page count when offline.
-          }
+    // build() can start a load that needs no I/O when metadata is in memory.
+    await Future<void>.value();
+    if (!mounted) return;
+    final chapter = reader.chapter;
+    final server = Nas.current;
+    final chapters = reader.widget.chapters;
+    final chapterId = chapters?.ids.elementAtOrNull(chapter - 1);
+    String? bookId;
+    List<String>? images;
+    try {
+      if (reader.type == ComicType.nasLibrary) {
+        if (chapterId == null) throw '章节不存在';
+        bookId = chapterId;
+        var total = bookPageCount(reader.widget.libraryBooks, chapterId);
+        if (total == 0) {
+          final detail = await NasLibrary.ensureSeries(reader.cid);
+          total = bookPageCount(detail?.books, chapterId);
         }
-        if (total <= 0) {
-          final cached = NasLibrary.cachedSeries(reader.cid);
-          if (cached != null) {
-            for (final book in cached.books) {
-              if (book.id == bookId) {
-                total = book.pages;
-                break;
-              }
-            }
-          }
-        }
-        if (total <= 0) total = reader.history?.maxPage ?? 0;
-        if (total <= 0) throw '无法获取章节页数，请检查服务器连接';
-        final images = List<String>.generate(
+        if (total == 0) throw '无法获取章节页数，请检查服务器连接';
+        images = List.generate(
           total,
-          (i) => NasLibrary.pageKey(bookId, i + 1),
+          (i) => NasLibrary.pageKey(chapterId, i + 1),
         );
-        setState(() {
-          reader.images = images;
-          reader.isLoading = false;
-          inProgress = false;
-          _handleJumpToLastPage();
-          Future.microtask(() {
-            reader.updateHistory();
-          });
-        });
-      } catch (e) {
-        setState(() {
-          error = e.toString();
-          reader.isLoading = false;
-          inProgress = false;
-        });
-      }
-      context.readerScaffold.update();
-      return;
-    }
-    if (reader.type == ComicType.local ||
-        (LocalManager().isDownloaded(
+      } else if (reader.type == ComicType.local ||
+          LocalManager().isDownloaded(
+            reader.cid,
+            reader.type,
+            chapter,
+            chapters,
+          )) {
+        images = await LocalManager().getImages(
           reader.cid,
           reader.type,
-          reader.chapter,
-          reader.widget.chapters,
-        ))) {
-      try {
-        var images = await LocalManager().getImages(
-          reader.cid,
-          reader.type,
-          reader.chapter,
+          chapter,
         );
-        setState(() {
-          reader.images = images;
-          reader.isLoading = false;
-          inProgress = false;
-          _handleJumpToLastPage();
-          Future.microtask(() {
-            reader.updateHistory();
-          });
-        });
-      } catch (e) {
-        setState(() {
-          error = e.toString();
-          reader.isLoading = false;
-          inProgress = false;
-        });
-      }
-    } else {
-      var loadedFromLibrary = false;
-      // When an online source comic has been downloaded to the server library,
-      // read the matching chapter from Komga just like Venera reads a locally
-      // downloaded chapter, while keeping the source's chapter list and
-      // history identity.
-      try {
-        final book = await NasLibrary.bookForSourceChapter(
-          sourceKey: reader.type.sourceKey,
-          cid: reader.cid,
-          chapter: reader.chapter,
-          chapters: reader.widget.chapters,
-        );
-        if (book != null) {
-          var total = book.pages;
-          if (total <= 0) total = reader.history?.maxPage ?? 0;
-          if (total > 0) {
-            reader.activeLibraryBookId = book.id;
-            final images = List<String>.generate(
-              total,
+      } else {
+        // Keep the online source identity even when the library serves the images.
+        try {
+          final book = await NasLibrary.bookForSourceChapter(
+            sourceKey: reader.type.sourceKey,
+            cid: reader.cid,
+            chapter: chapter,
+            chapters: chapters,
+          );
+          if (book != null && book.pages > 0 && server == Nas.current) {
+            bookId = book.id;
+            images = List.generate(
+              book.pages,
               (i) => NasLibrary.pageKey(book.id, i + 1),
             );
-            setState(() {
-              reader.images = images;
-              reader.isLoading = false;
-              inProgress = false;
-              _handleJumpToLastPage();
-              Future.microtask(() {
-                reader.updateHistory();
-              });
-            });
-            loadedFromLibrary = true;
           }
+        } catch (_) {
+          // Library unavailable. Try the source below.
         }
-      } catch (_) {
-        // Fall back to the online source below.
-      }
-      if (!loadedFromLibrary) {
-        var cp = reader.widget.chapters?.ids.elementAtOrNull(
-          reader.chapter - 1,
-        );
-        var res = await reader.type.comicSource!.loadComicPages!(
-          reader.widget.cid,
-          cp,
-        );
-        if (res.error) {
-          setState(() {
-            error = res.errorMessage;
-            reader.isLoading = false;
-            inProgress = false;
-          });
-        } else {
-          setState(() {
-            reader.images = res.data;
-            reader.isLoading = false;
-            inProgress = false;
-            _handleJumpToLastPage();
-            Future.microtask(() {
-              reader.updateHistory();
-            });
-          });
+        if (!mounted || chapter != reader.chapter) return;
+        if (images == null) {
+          final res = await reader.type.comicSource!.loadComicPages!(
+            reader.cid,
+            chapterId,
+          );
+          if (res.error) throw res.errorMessage ?? '章节加载失败';
+          images = res.data;
         }
       }
+      if (!mounted || chapter != reader.chapter) return;
+      if (bookId != null && server != Nas.current) throw '服务器已切换，请重新打开漫画';
+      if (images.isEmpty) throw '章节没有可阅读的页面';
+      setState(() {
+        reader.activeLibraryBookId = bookId;
+        reader.images = images;
+        reader.isLoading = false;
+        inProgress = false;
+        reader._page = reader.page.clamp(1, reader.maxPage);
+        _handleJumpToLastPage();
+      });
+      reader.updateHistory();
+    } catch (e) {
+      if (!mounted || chapter != reader.chapter) return;
+      setState(() {
+        error = e.toString();
+        reader.isLoading = false;
+        inProgress = false;
+      });
     }
     context.readerScaffold.update();
   }

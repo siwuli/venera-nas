@@ -22,6 +22,12 @@ void main() {
   });
   final partial = [five, eight];
   check(
+    bookPageCount(partial, 'c') == 15 &&
+        bookPageCount(partial, 'absent') == 0 &&
+        bookPageCount(null, 'b') == 0,
+    'only the requested book supplies its page count',
+  );
+  check(
     chapterBook([five], 1) == null && chapterBook([five], 5) == five,
     '05.cbz is never chapter one',
   );
