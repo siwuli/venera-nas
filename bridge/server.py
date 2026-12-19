@@ -297,6 +297,7 @@ def library_index(root):
         lib = C["roots"][root].get("id")
         require(lib)
         by_id, by_name = {}, {}
+        seen = set()
         session, base = komga()
         with session:
             page = 0
@@ -312,21 +313,32 @@ def library_index(root):
                 require(res.status_code == 200)
                 data = res.json()
                 rows = data["content"]
+                require(isinstance(rows, list))
+                before = len(seen)
                 for row in rows:
+                    ident = row.get("id")
+                    require(isinstance(ident, str) and ident)
                     require(row.get("libraryId", lib) == lib)
+                    if ident in seen:
+                        continue
+                    seen.add(ident)
                     name = row["name"]
                     item = series_dto(row)
                     by_name.setdefault(name, []).append(item)
                     match = re.match(r"^JM([0-9]+)-", name, re.I)
                     if match:
                         by_id.setdefault(match[1], []).append(item)
-                page += 1
-                if (
-                    not rows
-                    or data.get("last")
-                    or page * data.get("size", 200) >= data["totalElements"]
-                ):
+                total = data.get("totalElements")
+                if total is not None:
+                    require(type(total) is int and total >= 0)
+                    if len(seen) >= total:
+                        break
+                    # A partial snapshot must never replace the last complete index.
+                    require(not data.get("last"))
+                elif data.get("last", True):
                     break
+                require(len(seen) > before)
+                page += 1
         result = (by_id, by_name)
         indexes[root] = (version, time.monotonic() + 120, result)
         return result
@@ -638,7 +650,7 @@ def route(path, b):
         require(isinstance(content, list))
         return {
             "content": [series_dto(x) for x in content],
-            "totalElements": data.get("totalElements", 0),
+            "totalElements": data.get("totalElements", page * size + len(content)),
             "page": data.get("page", page),
             "size": data.get("size", size),
         }

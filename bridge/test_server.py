@@ -286,6 +286,41 @@ class TestBridge(unittest.TestCase):
         self.save_pages_and_finish(key)
         self.assertEqual((self.series_dir / "cover.png").read_bytes(), self.image)
 
+    def test_index_follows_capped_pages_and_deduplicates_overlaps(self):
+        first = {"id": "s1", "name": "jm12-A"}
+        second = {"id": "s2", "name": "JM13-B"}
+        third = {"id": "s3", "name": "JM13-C"}
+        session = self.use_session(
+            FakeResponse({"content": [first], "totalElements": 3}),
+            FakeResponse({"content": [first, second], "totalElements": 3}),
+            FakeResponse({"content": [third], "totalElements": 3, "last": True}),
+        )
+        self.assertEqual(
+            self.b.route("/library/jm-index", b'{"root":"Books"}'), {"12": "s1"}
+        )
+        self.assertEqual([call[2]["params"]["page"] for call in session.calls], [0, 1, 2])
+        self.assertEqual(len(self.b.library_index("Books")[0]["13"]), 2)
+        self.assertTrue(session.closed)
+
+    def test_incomplete_index_never_replaces_good_snapshot(self):
+        first = {"id": "s1", "name": "JM12-A"}
+        self.use_session(
+            FakeResponse({"content": [first], "totalElements": 1}),
+            FakeResponse({"content": [first], "totalElements": 2}),
+            FakeResponse({"content": [first], "totalElements": 2}),
+        )
+        self.b.library_index("Books")
+        previous = self.b.indexes["Books"]
+        self.b.invalidate_index("Books")
+        with self.assertRaises(ValueError):
+            self.b.library_index("Books")
+        self.assertIs(self.b.indexes["Books"], previous)
+
+    def test_missing_total_still_lists_results(self):
+        self.use_session(FakeResponse({"content": [{"id": "a", "name": "A"}]}))
+        result = self.b.route("/library/series", b'{"root":"Books"}')
+        self.assertEqual(result["totalElements"], 1)
+
     def test_library_series(self):
         raw = {
             "id": "series-1",
