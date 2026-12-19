@@ -19,6 +19,7 @@ import 'package:venera/utils/translations.dart';
 
 import 'app.dart';
 import 'consts.dart';
+import 'history_schema.dart';
 
 part "image_favorites.dart";
 
@@ -189,10 +190,9 @@ class HistoryManager with ChangeNotifier {
   int get length => _db.select("select count(*) from history;").first[0] as int;
 
   /// Cache of history ids. Improve the performance of find operation.
-  Map<String, bool>? _cachedHistoryIds;
+  Set<(String, int)>? _cachedHistoryIds;
 
-  /// Cache records recently modified by the app. Improve the performance of listeners.
-  final cachedHistories = <String, History>{};
+  final _cachedHistories = <(String, int), History>{};
 
   bool isInitialized = false;
 
@@ -202,26 +202,14 @@ class HistoryManager with ChangeNotifier {
     }
     _db = sqlite3.open("${App.dataPath}/history.db");
 
-    _db.execute("""
-        create table if not exists history  (
-          id text primary key,
-          title text,
-          subtitle text,
-          cover text,
-          time int,
-          type int,
-          ep int,
-          page int,
-          readEpisode text,
-          max_page int,
-          chapter_group int
-        );
-      """);
-
-    var columns = _db.select("PRAGMA table_info(history);");
-    if (!columns.any((element) => element["name"] == "chapter_group")) {
-      _db.execute("alter table history add column chapter_group int;");
+    try {
+      ensureHistorySchema(_db);
+    } catch (_) {
+      _db.dispose();
+      rethrow;
     }
+    _cachedHistoryIds = null;
+    _cachedHistories.clear();
 
     notifyListeners();
     ImageFavoriteManager().init();
@@ -263,15 +251,7 @@ class HistoryManager with ChangeNotifier {
     _haveAsyncTask = true;
     await _addHistoryAsync(_db.handle.address, newItem);
     _haveAsyncTask = false;
-    if (_cachedHistoryIds == null) {
-      updateCache();
-    } else {
-      _cachedHistoryIds![newItem.id] = true;
-    }
-    cachedHistories[newItem.id] = newItem;
-    if (cachedHistories.length > 10) {
-      cachedHistories.remove(cachedHistories.keys.first);
-    }
+    _cacheHistory(newItem);
     notifyListeners();
   }
 
@@ -292,15 +272,7 @@ class HistoryManager with ChangeNotifier {
       newItem.maxPage,
       newItem.group,
     ]);
-    if (_cachedHistoryIds == null) {
-      updateCache();
-    } else {
-      _cachedHistoryIds![newItem.id] = true;
-    }
-    cachedHistories[newItem.id] = newItem;
-    if (cachedHistories.length > 10) {
-      cachedHistories.remove(cachedHistories.keys.first);
-    }
+    _cacheHistory(newItem);
     notifyListeners();
   }
 
@@ -350,31 +322,29 @@ class HistoryManager with ChangeNotifier {
     notifyListeners();
   }
 
-  void updateCache() {
-    _cachedHistoryIds = {};
-    var res = _db.select("""
-        select id from history;
-      """);
-    for (var element in res) {
-      _cachedHistoryIds![element["id"] as String] = true;
-    }
-    for (var key in cachedHistories.keys.toList()) {
-      if (!_cachedHistoryIds!.containsKey(key)) {
-        cachedHistories.remove(key);
-      }
+  void _cacheHistory(History item) {
+    final key = (item.id, item.type.value);
+    _cachedHistoryIds?.add(key);
+    _cachedHistories[key] = item;
+    if (_cachedHistories.length > 10) {
+      _cachedHistories.remove(_cachedHistories.keys.first);
     }
   }
 
+  void updateCache() {
+    _cachedHistoryIds = {
+      for (final row in _db.select('select id, type from history'))
+        (row['id'] as String, row['type'] as int),
+    };
+    _cachedHistories.removeWhere((key, _) => !_cachedHistoryIds!.contains(key));
+  }
+
   History? find(String id, ComicType type) {
-    if (_cachedHistoryIds == null) {
-      updateCache();
-    }
-    if (!_cachedHistoryIds!.containsKey(id)) {
-      return null;
-    }
-    if (cachedHistories.containsKey(id)) {
-      return cachedHistories[id];
-    }
+    final key = (id, type.value);
+    if (_cachedHistoryIds == null) updateCache();
+    if (!_cachedHistoryIds!.contains(key)) return null;
+    final cached = _cachedHistories[key];
+    if (cached != null) return cached;
 
     var res = _db.select(
       """
