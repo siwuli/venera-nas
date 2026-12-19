@@ -186,6 +186,22 @@ class TestBridge(unittest.TestCase):
                 self.b.route(path, self.image)
         self.assertEqual(self.b.route(f"/status/{key}", b"")["state"], "relay")
 
+    def test_corrupt_job_does_not_block_restart_or_remove_pages(self):
+        item = {"url": "https://example.invalid/a", "headers": {}}
+        key = self.begin()["key"]
+        self.b.route(f"/page/{key}/0", self.image)
+        bad = self.b.STAGE / key / "job"
+        bad.write_bytes(b'{"nonce":')
+        other = self.begin(ep="2")["key"]
+        valid = self.b.STAGE / other / "job"
+        valid.write_text(json.dumps({"nonce": "current", "items": [item, item]}))
+        self.b.restore_jobs()
+        self.assertEqual(self.b.jobs.get_nowait(), (valid.parent, "current"))
+        self.assertFalse(self.b.is_current_job(valid, "old"))
+        status = self.b.route(f"/status/{key}", b"")
+        self.assertEqual(status["state"], "relay")
+        self.assertEqual(status["received"], [0])
+
     def test_cancel(self):
         key = self.begin()["key"]
         self.b.route("/cancel/" + key, b"")

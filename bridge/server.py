@@ -475,36 +475,70 @@ def enqueue(d, items):
     jobs.put((d, job["nonce"]))
 
 
+def read_job(path):
+    try:
+        job = json.loads(path.read_bytes())
+        require(isinstance(job, dict) and isinstance(job.get("nonce"), str))
+        require(isinstance(job.get("items"), list) and job["items"])
+        return job
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        # A broken direct request can be retried through relay. Keep every page.
+        logging.warning("Paused invalid queue entry %s", path.parent.name[:10])
+        path.unlink(missing_ok=True)
+        return None
+
+
+def restore_jobs():
+    for path in STAGE.glob("*/job"):
+        if not re.fullmatch("[0-9a-f]{64}", path.parent.name):
+            continue
+        try:
+            job = read_job(path)
+            if job is not None:
+                jobs.put((path.parent, job["nonce"]))
+        except OSError as error:
+            logging.warning("Cannot restore job %s: %s", path.parent.name[:10], type(error).__name__)
+
+
+def is_current_job(path, nonce):
+    job = read_job(path)
+    return job is not None and job["nonce"] == nonce
+
+
 def worker():
     while True:
         d, nonce = jobs.get()
         p = d / "job"
         try:
             with lock:
-                if not p.exists():
-                    continue
-                job = json.loads(p.read_bytes())
-                if job["nonce"] != nonce:
+                job = read_job(p)
+                if job is None or job["nonce"] != nonce:
                     continue
                 m = json.loads((d / "meta").read_bytes())
             for i, item in enumerate(job["items"]):
                 if (d / f"{i:05d}.page").exists():
                     continue
-                if not p.exists():
-                    break
+                with lock:
+                    if not is_current_job(p, nonce):
+                        break
                 data = fetch(item)
                 with lock:
-                    if not p.exists() or json.loads(p.read_bytes())["nonce"] != nonce:
+                    if not is_current_job(p, nonce):
                         break
                     save_page(d, i, data)
             else:
                 with lock:
-                    if p.exists() and json.loads(p.read_bytes())["nonce"] == nonce:
+                    if is_current_job(p, nonce):
                         finish(d, m)
         except Exception as e:
-            with lock:
-                if p.exists() and json.loads(p.read_bytes())["nonce"] == nonce:
-                    p.unlink()
+            try:
+                with lock:
+                    if is_current_job(p, nonce):
+                        p.unlink(missing_ok=True)
+            except OSError as error:
+                logging.warning("Unable to pause %s: %s", d.name[:10], type(error).__name__)
             logging.info("Switch to relay %s %s", d.name[:10], type(e).__name__)
         finally:
             jobs.task_done()
@@ -814,8 +848,7 @@ if __name__ == "__main__":
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("tls.pem", "tls.key")
     httpd = Server((C.get("bind", "127.0.0.1"), int(C.get("port", 8092))), Handler)
-    for p in STAGE.glob("*/job"):
-        jobs.put((p.parent, json.loads(p.read_bytes())["nonce"]))
+    restore_jobs()
     for fn in (worker, worker, cleanup):
         threading.Thread(target=fn, daemon=True).start()
     httpd.serve_forever()
