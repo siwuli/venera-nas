@@ -29,11 +29,24 @@ Stream<List<int>> cbz(Stream<(String, List<int>)> entries) async* {
   final index = _Record();
   await for (final (file, bytes) in entries) {
     final name = utf8.encode(file);
+    // ZIP32 must also fit the central directory and the end record. Check
+    // before computing the CRC or writing an entry that cannot be published.
+    final size =
+        offset +
+        30 +
+        name.length +
+        bytes.length +
+        index.b.length +
+        46 +
+        name.length +
+        22;
     if (bytes.isEmpty ||
+        name.isEmpty ||
         name.length > 65535 ||
         ++count >= 65535 ||
-        offset + bytes.length + name.length + 30 >= 0xffffffff)
+        size >= 0xffffffff) {
       throw '章节为空或超过 ZIP32 限制';
+    }
     final crc = _crc(bytes);
     final header = _Record()..word(0x04034b50);
     index
@@ -64,6 +77,7 @@ Stream<List<int>> cbz(Stream<(String, List<int>)> entries) async* {
     yield header.b.takeBytes();
     yield bytes;
   }
+  if (count == 0) throw '章节为空或超过 ZIP32 限制';
   final end = _Record()
     ..word(0x06054b50)
     ..short(0)
