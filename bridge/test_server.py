@@ -169,6 +169,23 @@ class TestBridge(unittest.TestCase):
             self.assertEqual(z.read("00001.png"), self.image)
             self.assertIn(b"A &amp; B", z.read("ComicInfo.xml"))
 
+    def test_invalid_restart_keeps_resumable_pages(self):
+        key = self.begin(layout="original")["key"]
+        self.b.route(f"/page/{key}/0", self.image)
+        for changes in (dict(count=True), dict(number=1.5), dict(cover="bad!"), dict(items=[])):
+            with self.assertRaises(ValueError):
+                self.begin(layout="other", **changes)
+            self.assertEqual(self.b.route(f"/status/{key}", b"")["received"], [0])
+        self.assertEqual(self.begin(layout="original")["received"], [0])
+        self.assertEqual(self.begin(layout="new")["received"], [])
+
+    def test_invalid_action_shapes_do_not_change_state(self):
+        key = self.begin()["key"]
+        for path in (f"/page/{key}", f"/cancel/{key}/1", f"/finish/{key}/0"):
+            with self.assertRaises(ValueError):
+                self.b.route(path, self.image)
+        self.assertEqual(self.b.route(f"/status/{key}", b"")["state"], "relay")
+
     def test_cancel(self):
         key = self.begin()["key"]
         self.b.route("/cancel/" + key, b"")

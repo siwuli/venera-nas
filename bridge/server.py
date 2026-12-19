@@ -69,7 +69,8 @@ def fingerprint(s):
 
 
 def book(m):
-    require(0 < m["count"] <= 5000 and 0 < m["number"] <= 99999999)
+    require(type(m["count"]) is int and 0 < m["count"] <= 5000)
+    require(type(m["number"]) is int and 0 < m["number"] <= 99999999)
     require(
         all(
             isinstance(m[k], str) and len(m[k]) <= 4096
@@ -664,11 +665,25 @@ def route(path, b):
         return {"state": "saved"}
     if path == "/begin":
         m = json.loads(b)
+        require(isinstance(m, dict))
         items = m.pop("items", None)
         cover = m.pop("cover", None)
         key, out = book(m)
         if out.exists():
             return dict(state="done", key=key)
+        # Validate the entire replacement before touching resumable pages.
+        if not C.get("direct", True):
+            items = None
+        if items is not None:
+            require(isinstance(items, list) and len(items) == m["count"])
+            require(all(
+                isinstance(item, dict) and isinstance(item.get("url"), str)
+                and isinstance(item.get("headers"), dict) for item in items
+            ))
+        if cover is not None:
+            require(isinstance(cover, str) and len(cover) <= 8 * 1024**2)
+            cover = base64.b64decode(cover, validate=True)
+            kind(cover)
         d = STAGE / key
         d.mkdir(exist_ok=True, mode=0o700)
         if (d / "meta").exists():
@@ -678,14 +693,8 @@ def route(path, b):
                 d.mkdir(mode=0o700)
         write(d / "meta", json.dumps(m).encode())
         if cover is not None:
-            require(isinstance(cover, str) and len(cover) <= 8 * 1024**2)
-            data = base64.b64decode(cover, validate=True)
-            kind(data)
-            write(d / "cover", data)
-        if not C.get("direct", True):
-            items = None
+            write(d / "cover", cover)
         if items and not (d / "job").exists():
-            require(len(items) == m["count"])
             enqueue(d, items)
         return status(d)
     match = re.fullmatch(
@@ -693,6 +702,7 @@ def route(path, b):
     )
     require(match)
     action, key, index = match.groups()
+    require((action == "page") == (index is not None))
     d = STAGE / key
     if not (d / "meta").is_file():
         return {"state": "gone"}
