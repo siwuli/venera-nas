@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:venera/network/library_connection.dart';
 
@@ -20,28 +21,43 @@ Future<void> main() async {
   });
   var put = 201, move = 412, deletes = 0, moves = 0, uploads = 0;
   bool exists = false, race = false;
+  String? artwork, mime;
   server.listen((request) async {
     final res = request.response;
     await request.drain<void>();
     switch (request.method) {
+      case 'PROPFIND':
+        if (request.headers.value('Depth') != '1')
+          throw StateError('missing depth');
+        res.statusCode = 207;
+        res.add(
+          utf8.encode('''<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/series/</d:href></d:response>
+          <d:response><d:href>/dav/series/${artwork ?? '01.cbz'}</d:href></d:response>
+        </d:multistatus>'''),
+        );
       case 'MKCOL':
         res.statusCode = 405;
       case 'HEAD':
         res.statusCode = exists ? 200 : 404;
       case 'PUT':
         uploads++;
-        if (request.headers.value('If-None-Match') != '*')
+        mime = request.headers.contentType?.mimeType;
+        if (request.headers.value('If-None-Match') != '*') {
           throw StateError('PUT must be exclusive');
+        }
         res.statusCode = put;
       case 'MOVE':
         moves++;
-        if (request.headers.value('Overwrite') != 'F')
+        if (request.headers.value('Overwrite') != 'F') {
           throw StateError('MOVE must not replace a book');
+        }
         if (race) exists = true;
         res.statusCode = move;
       case 'DELETE':
-        if (!request.uri.path.endsWith('.part'))
+        if (!request.uri.path.endsWith('.part')) {
           throw StateError('not a temporary file');
+        }
         deletes++;
         res.statusCode = 204;
       default:
@@ -88,6 +104,25 @@ Future<void> main() async {
     check(
       await upload() && deletes == 2 && moves == 3,
       'successful MOVE does not trigger DELETE',
+    );
+    Future<void> cover() => lib.putBook(
+      'series',
+      'cover.png',
+      Stream.value([1, 2, 3]),
+      contentType: 'image/png',
+    );
+    final before = uploads;
+    artwork = 'P%6Fster.JPEG';
+    await cover();
+    check(
+      uploads == before && mime == 'application/zip',
+      'existing mixed-case poster protects artwork',
+    );
+    artwork = null;
+    await cover();
+    check(
+      uploads == before + 1 && mime == 'image/png',
+      'cover and CBZ use distinct content types',
     );
   } finally {
     lib.close();

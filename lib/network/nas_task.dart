@@ -244,6 +244,12 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     bool coverTried = false;
     bool coverSent = false;
     List<int>? coverData;
+    const coverNames = {
+      'image/jpeg': 'cover.jpg',
+      'image/png': 'cover.png',
+      'image/webp': 'cover.webp',
+      'image/gif': 'cover.gif',
+    };
     Future<List<int>?> loadCover() async {
       final url = comic?.cover;
       if (url == null || url.isEmpty) return null;
@@ -253,8 +259,12 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           source.key,
           id,
         )) {
-          if (p.imageBytes != null && p.imageBytes!.isNotEmpty) {
-            return p.imageBytes;
+          final data = p.imageBytes;
+          if (data != null &&
+              data.isNotEmpty &&
+              data.length <= 4 * 1024 * 1024 &&
+              coverNames.containsKey(detectFileType(data).mime)) {
+            return data;
           }
         }
       } catch (_) {}
@@ -327,6 +337,11 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
             final data = p.imageBytes!;
             final type = detectFileType(data);
             if (!type.mime.startsWith('image/')) throw '第 ${i + 1} 页不是有效图片';
+            if (data.length > 48 * 1024 * 1024)
+              throw '第 ${i + 1} 页超过 48 MiB 限制';
+            if (i == 0 && !coverSent && coverNames.containsKey(type.mime)) {
+              coverData ??= data;
+            }
             onData(data.length);
             yield ('${(i + 1).toString().padLeft(5, "0")}${type.ext}', data);
           }
@@ -339,35 +354,37 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           );
         }
 
-        if (!coverSent && coverData != null) {
-          final type = detectFileType(coverData);
-          final name = switch (type.mime) {
-            'image/jpeg' => 'cover.jpg',
-            'image/png' => 'cover.png',
-            'image/webp' => 'cover.webp',
-            'image/gif' => 'cover.gif',
-            _ => null,
-          };
-          if (name != null) {
-            try {
-              await server.putBook(dir, name, Stream.value(coverData));
-              coverSent = true;
-            } catch (_) {}
-          }
-        }
         await server.putBook(dir, file, cbz(images()));
         check(run);
+        final artwork = coverData;
+        if (!coverSent && artwork != null) {
+          final mime = detectFileType(artwork).mime;
+          final name = coverNames[mime];
+          if (name != null) {
+            try {
+              await server.putBook(
+                dir,
+                name,
+                Stream.value(artwork),
+                contentType: mime,
+              );
+              coverSent = true;
+              coverData = null;
+            } catch (_) {
+              // Artwork is optional; keep the completed chapter and retry later.
+            }
+            check(run);
+          }
+        }
         completed(tag);
         continue;
       }
       final items = await direct(pages, ep, run);
       check(run);
       final body = <String, dynamic>{...meta, 'items': items};
-      if (!coverSent &&
-          coverData != null &&
-          coverData.isNotEmpty &&
-          coverData.length <= 4 * 1024 * 1024) {
-        body['cover'] = base64Encode(coverData);
+      final artwork = coverData;
+      if (!coverSent && artwork != null) {
+        body['cover'] = base64Encode(artwork);
       }
       final state = await Nas.call('/begin', body);
       final key = state['key'] as String;

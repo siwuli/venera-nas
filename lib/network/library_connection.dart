@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:xml/xml.dart';
 import 'library_bytes.dart';
 import 'library_models.dart';
 
@@ -412,12 +413,45 @@ class LibraryConnection {
     return res.statusCode;
   }
 
+  // A depth-one listing preserves artwork with a different extension or
+  // letter case (for example Poster.JPEG) without probing guessed filenames.
+  Future<bool> _hasArtwork(String dir) async {
+    final res = await request(
+      'PROPFIND',
+      '$dir/',
+      webdav: true,
+      headers: {'Depth': '1', 'Content-Type': 'application/xml; charset=utf-8'},
+      bytes: utf8.encode(
+        '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>',
+      ),
+    );
+    final bytes = await readLibraryBytes(res, 4 * 1024 * 1024);
+    if (res.statusCode != 207) throw '无法确认已有封面';
+    final xml = XmlDocument.parse(utf8.decode(bytes));
+    if (xml.rootElement.name.local != 'multistatus') throw '无法确认已有封面';
+    final artwork = RegExp(r'^(cover|poster)\.[^.]+$', caseSensitive: false);
+    var listed = false;
+    for (final entry in xml.rootElement.childElements) {
+      if (entry.name.local != 'response') continue;
+      final href = entry.childElements
+          .where((e) => e.name.local == 'href')
+          .firstOrNull;
+      if (href == null) throw '无法确认已有封面';
+      final path = Uri.parse(href.innerText.trim()).pathSegments;
+      if (path.isNotEmpty && artwork.hasMatch(path.last)) return true;
+      listed = true;
+    }
+    if (!listed) throw '无法确认已有封面';
+    return false;
+  }
+
   // MKCOL, PUT to a temporary resource, then MOVE without overwriting.
   Future<void> putBook(
     String relative,
     String name,
-    Stream<List<int>> book,
-  ) async {
+    Stream<List<int>> book, {
+    String contentType = 'application/zip',
+  }) async {
     if (name.isEmpty ||
         name.startsWith('.') ||
         name.contains('/') ||
@@ -426,12 +460,14 @@ class LibraryConnection {
     }
     String dir = '';
     for (final part in relative.split('/')) {
-      if (part.isEmpty || part.startsWith('.') || part.contains('\\'))
+      if (part.isEmpty || part.startsWith('.') || part.contains('\\')) {
         throw 'WebDAV 目录不合法';
+      }
       dir += '/${Uri.encodeComponent(part)}';
       final code = await _dav('MKCOL', '$dir/');
       if (![201, 405].contains(code)) throw 'WebDAV 建目录失败（$code）';
     }
+    if (contentType.startsWith('image/') && await _hasArtwork(dir)) return;
     final dest = '$dir/${Uri.encodeComponent(name)}';
     final exists = await _dav('HEAD', dest);
     if (exists == 200) return;
@@ -444,7 +480,7 @@ class LibraryConnection {
       final upload = await _dav(
         'PUT',
         tmp,
-        headers: {'If-None-Match': '*', 'Content-Type': 'application/zip'},
+        headers: {'If-None-Match': '*', 'Content-Type': contentType},
         stream: book,
       );
       if (![200, 201, 204].contains(upload)) {
