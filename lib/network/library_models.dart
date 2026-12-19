@@ -93,9 +93,31 @@ class LibraryBook {
       pages: _toInt(m['pagesCount']),
       page: p['page'] is num ? (p['page'] as num).toInt() : null,
       completed: p['completed'] == true,
-      readDate: p['readDate']?.toString(),
+      readDate: (p['readDate'] ?? p['lastModified'])?.toString(),
     );
   }
+
+  Map<String, dynamic> toCache() => {
+    'id': id,
+    'name': name,
+    'number': number,
+    'pages': pages,
+    if (page != null) 'page': page,
+    if (completed) 'completed': true,
+    if (readDate != null) 'readDate': readDate,
+  };
+
+  factory LibraryBook.fromCache(Map entry) => LibraryBook.fromJson({
+    'id': entry['id'],
+    'name': entry['name'],
+    'number': entry['number'],
+    'media': {'pagesCount': entry['pages']},
+    'readProgress': {
+      'page': entry['page'],
+      'completed': entry['completed'],
+      'readDate': entry['readDate'],
+    },
+  });
 
   bool get hasProgress => completed || (page != null && page! >= 1);
 

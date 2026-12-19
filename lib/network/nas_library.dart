@@ -477,10 +477,7 @@ class NasLibrary {
         'name': series.name,
         'authors': series.authors,
         'summary': series.summary,
-        'books': [
-          for (final b in books)
-            {'id': b.id, 'name': b.name, 'number': b.number, 'pages': b.pages},
-        ],
+        'books': [for (final book in books) book.toCache()],
       };
       while (cache.length > 80) {
         cache.remove(cache.keys.first);
@@ -504,26 +501,18 @@ class NasLibrary {
       final books = <LibraryBook>[];
       for (final b in booksRaw) {
         if (b is! Map) continue;
-        books.add(
-          LibraryBook(
-            id: '${b['id'] ?? ''}',
-            name: '${b['name'] ?? ''}',
-            number: b['number'] is num ? (b['number'] as num).toInt() : 0,
-            pages: b['pages'] is num ? (b['pages'] as num).toInt() : 0,
-            page: null,
-            completed: false,
-            readDate: null,
-          ),
-        );
+        books.add(LibraryBook.fromCache(b));
       }
       if (books.isEmpty) return null;
       final series = LibrarySeries(
         id: id,
         name: '${entry['name'] ?? ''}',
         booksCount: books.length,
-        readCount: 0,
-        unreadCount: books.length,
-        inProgressCount: 0,
+        readCount: books.where((book) => book.completed).length,
+        unreadCount: books.where((book) => !book.hasProgress).length,
+        inProgressCount: books
+            .where((book) => book.hasProgress && !book.completed)
+            .length,
         created: '',
         lastModified: '',
         authors: '${entry['authors'] ?? ''}',

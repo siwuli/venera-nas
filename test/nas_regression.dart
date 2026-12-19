@@ -73,6 +73,28 @@ void main() {
         sourceChapterNumber({'name': 'normal', 'sourceNumber': '3.0'}) == 3,
     'special chapters do not collide with integer episodes',
   );
+  final progress = LibraryBook.fromJson({
+    'id': 'active',
+    'name': '05.cbz',
+    'media': {'pagesCount': 18},
+    'readProgress': {'page': 12, 'lastModified': '2026-10-01T10:00:00Z'},
+  });
+  final cached = LibraryBook.fromCache(progress.toCache());
+  check(
+    cached.resumePage == 12 &&
+        cached.readDate == '2026-10-01T10:00:00Z' &&
+        cached.number == 5 &&
+        !cached.completed,
+    'offline cache retains source numbering and reading progress',
+  );
+  check(
+    !LibraryBook.fromCache({
+      'id': 'legacy',
+      'number': 2,
+      'pages': 30,
+    }).hasProgress,
+    'older caches without progress are still readable',
+  );
   final a = LibraryConnection({
     'url': 'https://a.invalid',
     'serverId': 'bridge:one',
