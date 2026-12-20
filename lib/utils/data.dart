@@ -5,6 +5,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/backup_database.dart';
+import 'package:venera/foundation/backup_sources.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/favorites.dart';
@@ -47,12 +48,8 @@ Future<File> exportAppData([bool sync = true]) async {
 }
 
 Future<void> importAppData(File file, [bool checkVersion = false]) async {
-  var cacheDirPath = FilePath.join(App.cachePath, 'temp_data');
-  var cacheDir = Directory(cacheDirPath);
-  if (cacheDir.existsSync()) {
-    cacheDir.deleteSync(recursive: true);
-  }
-  cacheDir.createSync();
+  final cacheDir = await Directory(App.cachePath).createTemp('venera-import-');
+  final cacheDirPath = cacheDir.path;
   try {
     await Isolate.run(() {
       ZipFile.openAndExtract(file.path, cacheDirPath);
@@ -114,19 +111,13 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
       );
     }
     if (data != null) appdata.syncData(data);
-    var comicSourceDir = FilePath.join(cacheDirPath, "comic_source");
-    if (Directory(comicSourceDir).existsSync()) {
-      Directory(FilePath.join(App.dataPath, "comic_source"))
-          .deleteIfExistsSync(recursive: true);
-      Directory(FilePath.join(App.dataPath, "comic_source")).createSync();
-      for (var file in Directory(comicSourceDir).listSync()) {
-        if (file is File) {
-          var targetFile =
-              FilePath.join(App.dataPath, "comic_source", file.name);
-          await file.copy(targetFile);
-        }
-      }
-      await ComicSourceManager().reload();
+    final sources = Directory(FilePath.join(cacheDirPath, 'comic_source'));
+    if (sources.existsSync()) {
+      await installSources(
+        sources,
+        Directory(FilePath.join(App.dataPath, 'comic_source')),
+        reload: () async => await ComicSourceManager().reload(),
+      );
     }
   } finally {
     cacheDir.deleteIgnoreError(recursive: true);
@@ -134,12 +125,8 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
 }
 
 Future<void> importPicaData(File file) async {
-  var cacheDirPath = FilePath.join(App.cachePath, 'temp_data');
-  var cacheDir = Directory(cacheDirPath);
-  if (cacheDir.existsSync()) {
-    cacheDir.deleteSync(recursive: true);
-  }
-  cacheDir.createSync();
+  final cacheDir = await Directory(App.cachePath).createTemp('venera-import-');
+  final cacheDirPath = cacheDir.path;
   try {
     await Isolate.run(() {
       ZipFile.openAndExtract(file.path, cacheDirPath);
