@@ -11,7 +11,8 @@ void main() {
   print('PASS long four-byte titles fit the directory byte limit');
   if (seriesFolder('jm', '5', '漫' * 100) != 'JM5-${'漫' * 60}' ||
       libraryFolder('...  a:/ b  ') != 'a b' ||
-      libraryFolder('/...') != '未命名') {
+      libraryFolder('/...') != '未命名' ||
+      seriesFolder('jm', '9', '') != 'JM9-未命名') {
     throw StateError('changed ordinary directory layout');
   }
   print('PASS ordinary names preserve the established layout');

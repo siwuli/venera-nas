@@ -17,7 +17,7 @@ String libraryFolder(String title, {String prefix = '', int max = 48}) {
     name.write(character);
   }
   return name.length == prefix.length
-      ? '${prefix}未命名'
+      ? '$prefix未命名'
       : name.toString().trimRight();
 }
 
