@@ -19,8 +19,9 @@ Future<void> main() async {
       );
       throw StateError('invalid source accepted');
     } on FormatException {
-      if (old.readAsStringSync() != 'old')
+      if (old.readAsStringSync() != 'old') {
         throw StateError('modified live sources');
+      }
     }
     print('PASS incomplete source copies leave existing files untouched');
     nested.deleteSync();
@@ -44,8 +45,9 @@ Future<void> main() async {
     await installSources(src, dst, reload: () async {});
     if (old.readAsStringSync() != 'new' ||
         File('${dst.path}/图源.data').readAsStringSync() != 'saved' ||
-        root.listSync().length != 2)
+        root.listSync().length != 2) {
       throw StateError('failed install or leaked files');
+    }
     print('PASS successful source import cleans up staged files');
   } finally {
     root.deleteSync(recursive: true);
