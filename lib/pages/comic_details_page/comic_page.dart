@@ -101,8 +101,9 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
           parts.any(
             (s) => s.isEmpty || s.startsWith('.') || s.contains('\\'),
           ) ||
-          dest['root'] == null)
+          dest['root'] == null) {
         return null;
+      }
       return NasPath(
         dest['root']!,
         parts.take(parts.length - 1).join('/'),
@@ -150,8 +151,9 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
           ? await server?.seriesDetail(seriesId)
           : await NasLibrary.ensureSeries(seriesId);
       if (!mounted || serial != _lookup || server != Nas.current) return false;
-      if ((live || force) && detail != null)
+      if ((live || force) && detail != null) {
         NasLibrary.cacheSeries(detail.series, detail.books);
+      }
       setState(() {
         _librarySeriesId = seriesId;
         _libraryBooks = detail?.books;

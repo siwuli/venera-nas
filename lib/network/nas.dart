@@ -29,7 +29,7 @@ class Nas {
         loaded.onIdentityResolved = () {
           if (current != loaded) return;
           try {
-            final temp = File(_file.path + '.identity');
+            final temp = File('${_file.path}.identity');
             temp.writeAsStringSync(jsonEncode(loaded.data), flush: true);
             temp.renameSync(_file.path);
             loaded.onIdentityResolved = null;
@@ -50,8 +50,9 @@ class Nas {
             sha256,
             utf8.encode(key),
           ).convert(utf8.encode(body['payload'])).toString() !=
-          body['mac'])
+          body['mac']) {
         return;
+      }
       final data = Map<String, String>.from(jsonDecode(body['payload']));
       data['token'] = key;
       final server = LibraryConnection(data);
@@ -168,7 +169,7 @@ class Nas {
       appdata.implicitData.addAll({
         'nasRoot': result.root,
         'nasLabel': roots[result.root],
-        'nasDav_' + result.root: result.prefix,
+        'nasDav_${result.root}': result.prefix,
         'nasSub': result.sub,
       });
       appdata.writeImplicitData();
@@ -234,6 +235,11 @@ class _PickerState extends State<_Picker> {
       prefix.trim(),
       widget.roots[root] ?? '',
     );
+    final davPath = [
+      dir.prefix,
+      dir.relative,
+    ].where((s) => s.isNotEmpty).join('/');
+    final display = Nas.current!.bridge ? dir.display : 'WebDAV / $davPath';
     final valid =
         root != null &&
         (dir.prefix.isEmpty ||
@@ -306,7 +312,7 @@ class _PickerState extends State<_Picker> {
             const SizedBox(height: 16),
             if (root != null)
               Text(
-                '${Nas.current!.bridge ? dir.display : 'WebDAV / ' + [dir.prefix, dir.relative].where((s) => s.isNotEmpty).join('/')}${widget.title == null ? '/〈书名〉' : ''}/',
+                '$display${widget.title == null ? '/〈书名〉' : ''}/',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             if (root != null &&

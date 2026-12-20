@@ -56,19 +56,23 @@ class LibraryConnection {
           u.host.isEmpty ||
           u.userInfo.isNotEmpty ||
           u.hasFragment ||
-          u.hasQuery)
+          u.hasQuery) {
         throw '请填写完整的服务 URL，不要包含用户名、密码或查询参数';
-      if (u.scheme == 'http' && this['plain'] != 'yes')
+      }
+      if (u.scheme == 'http' && this['plain'] != 'yes') {
         throw '建议使用 HTTPS，使用 HTTP 需要确认明文传输风险';
+      }
     }
     if (pin.isNotEmpty &&
         (!RegExp(r'^[0-9a-f]{64}$').hasMatch(pin) ||
             !bridge ||
-            !url.startsWith('https://')))
+            !url.startsWith('https://'))) {
       throw '证书指纹仅适用于 HTTPS 接收服务，请填 SHA-256';
+    }
     if (this['token'].isEmpty) throw bridge ? '请填写接收令牌' : '请填写 Komga API Key';
-    if (!bridge && (this['user'].isEmpty || this['password'].isEmpty))
+    if (!bridge && (this['user'].isEmpty || this['password'].isEmpty)) {
       throw '请填写 WebDAV 用户名和密码';
+    }
   }
 
   Future<HttpClientResponse> request(
@@ -87,11 +91,8 @@ class LibraryConnection {
     try {
       req.followRedirects = false;
       if (webdav) {
-        req.headers.set(
-          'Authorization',
-          'Basic ' +
-              base64Encode(utf8.encode('${this["user"]}:${this["password"]}')),
-        );
+        final credentials = utf8.encode('${this['user']}:${this['password']}');
+        req.headers.set('Authorization', 'Basic ${base64Encode(credentials)}');
       } else if (bridge) {
         req.headers.set('Authorization', 'Bearer ${this["token"]}');
       } else {
@@ -169,8 +170,7 @@ class LibraryConnection {
     // Direct Komga does not advertise an instance ID.
     final keys = roots.keys.toList()..sort();
     data['serverId'] =
-        'komga:' +
-        sha256.convert(utf8.encode(jsonEncode([keys, dav]))).toString();
+        'komga:${sha256.convert(utf8.encode(jsonEncode([keys, dav])))}';
     onIdentityResolved?.call();
     return roots;
   }

@@ -254,8 +254,9 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
     int count = 0;
     for (final c in books) {
       final source = c.type.comicSource;
-      if (source == null || LocalManager().isDownloading(c.id, c.type))
+      if (source == null || LocalManager().isDownloading(c.id, c.type)) {
         continue;
+      }
       LocalManager().addTask(
         NasTask(
           source,

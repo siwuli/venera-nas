@@ -77,10 +77,11 @@ class _ServerPageState extends State<ServerPage> {
         });
       }
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() {
           message = e is String ? e : '连接失败，请检查 URL、认证与网络';
         });
+      }
     } finally {
       if (server != Nas.current) server.close();
       if (mounted) setState(() => busy = false);

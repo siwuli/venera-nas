@@ -67,8 +67,9 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
           jsonDecode(await appdataFile.readAsString()) as Map<String, dynamic>;
       if (checkVersion) {
         final version = data['settings']?['dataVersion'];
-        if (version is int && version <= appdata.settings['dataVersion'])
+        if (version is int && version <= appdata.settings['dataVersion']) {
           return;
+        }
       }
       if (data['searchHistory'] != null && data['searchHistory'] is! List) {
         throw const FormatException('备份搜索记录格式错误');

@@ -150,21 +150,24 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       if (uri == null ||
           !['https', 'http'].contains(uri.scheme) ||
           uri.host.isEmpty ||
-          uri.userInfo.isNotEmpty)
+          uri.userInfo.isNotEmpty) {
         return null;
+      }
       final headers = <String, String>{'user-agent': webUA};
       for (final entry in (cfg['headers'] as Map? ?? {}).entries) {
         final name = entry.key.toString().toLowerCase();
-        if (['cookie', 'authorization', 'proxy-authorization'].contains(name))
+        if (['cookie', 'authorization', 'proxy-authorization'].contains(name)) {
           return null;
+        }
         if ([
           'user-agent',
           'referer',
           'origin',
           'accept',
           'accept-language',
-        ].contains(name))
+        ].contains(name)) {
           headers[name] = entry.value.toString();
+        }
       }
       items.add({'url': uri.toString(), 'headers': headers});
     }
@@ -225,16 +228,18 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
   Future<void> download(int run) async {
     final server = Nas.current;
     if (server == null) throw '请先配置下载服务器';
-    if (!(await server.libraries()).containsKey(dest.root))
+    if (!(await server.libraries()).containsKey(dest.root)) {
       throw '目标库不可用，请重新选择';
+    }
     check(run);
     comic ??= (await source.loadComicInfo!(id)).data;
     final info = comic!;
     final all = info.chapters?.allChapters ?? {'': info.title};
     final ids = all.keys.toList();
     final wanted = selected?.toSet() ?? ids.toSet();
-    if (wanted.isEmpty || !ids.toSet().containsAll(wanted))
+    if (wanted.isEmpty || !ids.toSet().containsAll(wanted)) {
       throw '章节列表已更改，请重新选择';
+    }
     final pending =
         <
           String,
@@ -287,8 +292,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         info.chapters == null ? null : ep,
       );
       check(run);
-      if (result.error || result.data.isEmpty)
+      if (result.error || result.data.isEmpty) {
         throw '图源未返回图片 · $label，请检查登录或重试';
+      }
       final pages = result.data;
       if (!coverTried) {
         coverTried = true;
@@ -337,8 +343,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
             final data = p.imageBytes!;
             final type = detectFileType(data);
             if (!type.mime.startsWith('image/')) throw '第 ${i + 1} 页不是有效图片';
-            if (data.length > 48 * 1024 * 1024)
+            if (data.length > 48 * 1024 * 1024) {
               throw '第 ${i + 1} 页超过 48 MiB 限制';
+            }
             if (i == 0 && !coverSent && coverNames.containsKey(type.mime)) {
               coverData ??= data;
             }
@@ -431,8 +438,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         await Future.delayed(const Duration(milliseconds: 1100));
         continue;
       }
-      if (state['state'] != 'done')
+      if (state['state'] != 'done') {
         await relay(run, state, job.pages, job.meta['ep'], job.label);
+      }
       pending.remove(key);
       completed(key);
     }
