@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
+import 'package:venera/foundation/backup_database.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/favorites.dart';
@@ -60,41 +61,58 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
     var localFavoriteFile = cacheDir.joinFile("local_favorite.db");
     var appdataFile = cacheDir.joinFile("appdata.json");
     var cookieFile = cacheDir.joinFile("cookie.db");
-    if (checkVersion && appdataFile.existsSync()) {
-      var data = jsonDecode(await appdataFile.readAsString());
-      var version = data["settings"]["dataVersion"];
-      if (version is int && version <= appdata.settings["dataVersion"]) {
-        return;
+    Map<String, dynamic>? data;
+    if (appdataFile.existsSync()) {
+      data =
+          jsonDecode(await appdataFile.readAsString()) as Map<String, dynamic>;
+      if (checkVersion) {
+        final version = data['settings']?['dataVersion'];
+        if (version is int && version <= appdata.settings['dataVersion'])
+          return;
+      }
+      if (data['searchHistory'] != null && data['searchHistory'] is! List) {
+        throw const FormatException('备份搜索记录格式错误');
       }
     }
-    if (await historyFile.exists()) {
-      await HistoryManager().pendingWrites;
-      HistoryManager().close();
-      File(FilePath.join(App.dataPath, "history.db")).deleteIfExistsSync();
-      historyFile.renameSync(FilePath.join(App.dataPath, "history.db"));
-      HistoryManager().init();
+    checkBackupDatabase(historyFile, table: 'history');
+    checkBackupDatabase(localFavoriteFile);
+    checkBackupDatabase(cookieFile, table: 'cookies');
+    if (historyFile.existsSync()) {
+      final manager = HistoryManager();
+      await manager.pendingWrites;
+      await installDatabase(
+        historyFile,
+        File(FilePath.join(App.dataPath, 'history.db')),
+        close: manager.close,
+        open: manager.init,
+      );
     }
-    if (await localFavoriteFile.exists()) {
-      LocalFavoritesManager().close();
-      File(FilePath.join(App.dataPath, "local_favorite.db"))
-          .deleteIfExistsSync();
-      localFavoriteFile
-          .renameSync(FilePath.join(App.dataPath, "local_favorite.db"));
-      LocalFavoritesManager().init();
+    if (localFavoriteFile.existsSync()) {
+      final manager = LocalFavoritesManager();
+      await installDatabase(
+        localFavoriteFile,
+        File(FilePath.join(App.dataPath, 'local_favorite.db')),
+        close: manager.close,
+        open: manager.init,
+      );
     }
-    if (await appdataFile.exists()) {
-      var content = await appdataFile.readAsString();
-      var data = jsonDecode(content);
-      appdata.syncData(data);
+    if (cookieFile.existsSync()) {
+      final path = FilePath.join(App.dataPath, 'cookie.db');
+      await installDatabase(
+        cookieFile,
+        File(path),
+        close: () => SingleInstanceCookieJar.instance?.dispose(),
+        open: () {
+          final jar = SingleInstanceCookieJar.instance;
+          if (jar == null) {
+            SingleInstanceCookieJar(path);
+          } else {
+            jar.init();
+          }
+        },
+      );
     }
-    if (await cookieFile.exists()) {
-      SingleInstanceCookieJar.instance?.dispose();
-      File(FilePath.join(App.dataPath, "cookie.db")).deleteIfExistsSync();
-      cookieFile.renameSync(FilePath.join(App.dataPath, "cookie.db"));
-      SingleInstanceCookieJar.instance =
-          SingleInstanceCookieJar(FilePath.join(App.dataPath, "cookie.db"))
-            ..init();
-    }
+    if (data != null) appdata.syncData(data);
     var comicSourceDir = FilePath.join(cacheDirPath, "comic_source");
     if (Directory(comicSourceDir).existsSync()) {
       Directory(FilePath.join(App.dataPath, "comic_source"))
