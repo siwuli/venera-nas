@@ -9,6 +9,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 
 import 'package:venera/foundation/local.dart';
 import 'library_connection.dart';
+import 'nas_paths.dart';
 part 'nas_config.dart';
 
 class Nas {
@@ -135,24 +136,10 @@ class Nas {
 
   static List<Map> get recent =>
       List<Map>.from(appdata.implicitData['nasRecent'] ?? []);
-  static String folder(String s, {int max = 48}) {
-    s = s
-        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim()
-        .replaceFirst(RegExp(r'^[. ]+'), '');
-    if (s.isEmpty) return '未命名';
-    return String.fromCharCodes(s.runes.take(max)).trim();
-  }
+  static String folder(String s) => libraryFolder(s);
 
-  /// Series folder name. JM downloads follow the existing jm-downloader
-  /// library layout: `JM<aid>-<title>` (title cleaned and capped at 60 chars).
-  static String seriesTitle(ComicSource source, String id, String title) {
-    if (source.key == 'jm' && RegExp(r'^[0-9]{1,12}$').hasMatch(id)) {
-      return 'JM$id-${folder(title, max: 60)}';
-    }
-    return folder(title);
-  }
+  static String seriesTitle(ComicSource source, String id, String title) =>
+      seriesFolder(source.key, id, title);
 
   static String get saved => [
     appdata.implicitData['nasLabel'],
