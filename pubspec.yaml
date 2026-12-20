@@ -11,6 +11,16 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  # Direct imports in lib/bootstrap_android.dart for the ARM64 build.
+  file_selector_android: ^0.5.1+12
+  local_auth_android: ^2.0.5
+  path_provider_android: ^2.2.15
+  url_launcher_android: ^6.3.14
+  flutter_inappwebview_android:
+    git:
+      url: https://github.com/venera-app/flutter_inappwebview
+      path: flutter_inappwebview_android
+      ref: 3ef899b3db57c911b080979f1392253b835f98ab
   path_provider: any
   intl: any
   window_manager: ^0.5.1
