@@ -317,7 +317,7 @@ class NasLibrary {
         return detail;
       } catch (_) {}
     }
-    return cachedSeries(seriesId);
+    return server == Nas.current ? cachedSeries(seriesId) : null;
   }
 
   /// Find the library book corresponding to a chapter of an online source
@@ -457,6 +457,7 @@ class NasLibrary {
     if (server == null) return false;
     try {
       final detail = await server.seriesDetail(history.id);
+      if (server != Nas.current) return false;
       final updated = History.fromMap({
         'type': history.type.value,
         'time': history.time.millisecondsSinceEpoch,

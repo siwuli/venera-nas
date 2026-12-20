@@ -48,10 +48,13 @@ class _LibraryPageState extends State<LibraryPage> {
   void _connectionChanged() {
     if (_connected == Nas.current || !mounted) return;
     _connected = Nas.current;
+    _debounce?.cancel();
     ++_generation;
     _search.clear();
     setState(() {
       _initializing = true;
+      _loading = false;
+      _loadingMore = false;
       _error = null;
       _roots = {};
       _root = null;
@@ -102,7 +105,7 @@ class _LibraryPageState extends State<LibraryPage> {
         setState(() => _error = '服务器没有可用的漫画库');
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || server != Nas.current) return;
       setState(() {
         _initializing = false;
         _error = e is String ? e : '无法连接漫画库，请检查服务器设置';
@@ -138,6 +141,7 @@ class _LibraryPageState extends State<LibraryPage> {
         _page = 0;
         _loading = false;
       });
+      _fillScreen(gen);
     } catch (e) {
       if (!mounted || gen != _generation) return;
       setState(() {
@@ -147,8 +151,26 @@ class _LibraryPageState extends State<LibraryPage> {
     }
   }
 
+  // A server may cap the first page below the number of visible cards.
+  // In that case there is no scroll event to request the next page.
+  void _fillScreen(int generation) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          generation == _generation &&
+          _scroll.hasClients &&
+          _scroll.position.maxScrollExtent == 0) {
+        unawaited(_loadMore());
+      }
+    });
+  }
+
   Future<void> _loadMore() async {
-    if (_loading || _loadingMore || _items.length >= _total) return;
+    if (_loading ||
+        _loadingMore ||
+        _debounce?.isActive == true ||
+        _items.length >= _total) {
+      return;
+    }
     final gen = _generation;
     final server = Nas.current;
     final root = _root;
@@ -163,11 +185,14 @@ class _LibraryPageState extends State<LibraryPage> {
       );
       if (!mounted || gen != _generation) return;
       NasLibrary.indexSeries(res.items);
+      final ids = _items.map((item) => item.id).toSet();
+      final fresh = res.items.where((item) => ids.add(item.id)).toList();
       setState(() {
-        _items.addAll(res.items);
-        _total = res.total;
+        _items.addAll(fresh);
+        _total = fresh.isEmpty ? _items.length : res.total;
         _page++;
       });
+      if (fresh.isNotEmpty) _fillScreen(gen);
     } catch (_) {
       // Keep the current list; scrolling again retries.
     } finally {
@@ -186,7 +211,10 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   void _onSearchChanged(String _) {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    // Immediately invalidate work for the previous query, even during debounce.
+    ++_generation;
+    setState(() => _loadingMore = false);
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 400), _reload);
   }
@@ -453,6 +481,7 @@ class LibrarySeriesPage extends StatefulWidget {
 }
 
 class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
+  int _generation = 0;
   LibrarySeries? _series;
   List<LibraryBook> _books = [];
   bool _loading = true;
@@ -465,6 +494,7 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
   }
 
   Future<void> _load() async {
+    final gen = ++_generation;
     final server = Nas.current;
     if (server == null) {
       setState(() {
@@ -479,17 +509,23 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     });
     try {
       final res = await server.seriesDetail(widget.seriesId);
+      if (!mounted || gen != _generation) return;
+      if (server != Nas.current) throw '服务器已切换，请重新打开漫画';
       NasLibrary.cacheSeries(res.series, res.books);
-      if (!mounted) return;
       setState(() {
         _series = res.series;
         _books = res.books;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _generation) return;
+      final cached = server == Nas.current
+          ? NasLibrary.cachedSeries(widget.seriesId)
+          : null;
       setState(() {
         _loading = false;
+        _series = cached?.series;
+        _books = cached?.books ?? [];
         _error = e is String ? e : '加载失败，请检查连接';
       });
     }
