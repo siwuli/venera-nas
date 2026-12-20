@@ -240,6 +240,22 @@ class LibraryConnection {
     return (items: items, total: total);
   }
 
+  /// Servers may enforce a smaller page size. Do not publish a partial
+  /// index if a server ignores the page parameter or stops making progress.
+  Stream<LibrarySeries> allSeries(String root) async* {
+    final seen = <String>{};
+    for (var page = 0; ; page++) {
+      final res = await _fetchSeries(root, page: page, size: 60, search: '');
+      final before = seen.length;
+      for (final item in res.items) {
+        if (item.id.isEmpty) throw '漫画库返回的系列缺少 ID';
+        if (seen.add(item.id)) yield item;
+      }
+      if (seen.length >= res.total) return;
+      if (seen.length == before) throw '漫画库分页不完整，请稍后重试';
+    }
+  }
+
   /// Komga's text search only covers metadata, not folder names. When a search
   /// returns nothing, fall back to matching the displayed series names (for
   /// example "JM123456").
@@ -249,15 +265,10 @@ class LibraryConnection {
     int page,
     int size,
   ) async {
-    const chunk = 60;
     final needle = keyword.toLowerCase();
     final matched = <LibrarySeries>[];
-    for (var p = 0; ; p++) {
-      final res = await _fetchSeries(root, page: p, size: chunk, search: '');
-      for (final item in res.items) {
-        if (item.name.toLowerCase().contains(needle)) matched.add(item);
-      }
-      if (res.items.length < chunk || (p + 1) * chunk >= res.total) break;
+    await for (final item in allSeries(root)) {
+      if (item.name.toLowerCase().contains(needle)) matched.add(item);
     }
     if (matched.isEmpty) return null;
     final start = page * size;
@@ -287,8 +298,9 @@ class LibraryConnection {
             RegExp(
               r'^JM[0-9]{1,12}-?$',
               caseSensitive: false,
-            ).hasMatch(keyword)))
+            ).hasMatch(keyword))) {
       return result;
+    }
     try {
       final fallback = await _searchNames(root, keyword, page, size);
       if (fallback != null) return fallback;

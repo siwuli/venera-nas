@@ -15,7 +15,7 @@ class NasLibrary {
 
   static final _pagePattern = RegExp(r'^nas://book/([^/]+)/page/(\d+)$');
   static final _coverPattern = RegExp(r'^nas://series/(.+)$');
-  static final _jmSeriesPattern = RegExp(r'^JM(\d+)-');
+  static final _jmSeriesPattern = RegExp(r'^JM(\d+)-', caseSensitive: false);
 
   static bool _migrating = false;
   static bool _indexing = false;
@@ -54,7 +54,7 @@ class NasLibrary {
 
   static String _titleWithoutPrefix(String name, String id) {
     final prefix = 'JM$id-';
-    if (!name.startsWith(prefix)) return name;
+    if (!name.toUpperCase().startsWith(prefix)) return name;
     final rest = name.substring(prefix.length).trim();
     return rest.isEmpty ? name : rest;
   }
@@ -75,8 +75,8 @@ class NasLibrary {
         final origin = originOfName(item.name);
         if (origin != null) {
           final key = _originIndexKey(origin.sourceKey, origin.id);
-          if (index[key] != item.id) {
-            index[key] = item.id;
+          if (index[key] != item.id && index[key] != '') {
+            index[key] = index[key] == null ? item.id : '';
             changed = true;
           }
         }
@@ -103,7 +103,7 @@ class NasLibrary {
       final raw = appdata.implicitData[_indexKey];
       if (raw is Map) {
         final value = raw[_originIndexKey(sourceKey, id)];
-        if (value is String && value.isNotEmpty) return value;
+        if (value is String) return value.isEmpty ? null : value;
       }
     } catch (_) {}
     try {
@@ -203,6 +203,12 @@ class NasLibrary {
         if (failed && reportErrors) throw '无法确认下载位置';
         return null;
       }
+      // If the full scan found multiple destinations, only an explicitly
+      // recorded download path above can resolve the ambiguity.
+      final index = appdata.implicitData[_indexKey];
+      if (index is Map && index[_originIndexKey(sourceKey, id)] == '') {
+        return null;
+      }
       final saved =
           appdata.implicitData['nasLibraryRoot'] ??
           appdata.implicitData['nasRoot'];
@@ -219,15 +225,15 @@ class NasLibrary {
             size: 30,
             search: keyword,
           );
-          for (final item in res.items) {
+          final matches = res.items.where((item) {
             final origin = originOfName(item.name);
-            if (origin != null &&
-                origin.sourceKey == sourceKey &&
-                origin.id == id) {
-              if (server != Nas.current) return null;
-              indexSeries([item]);
-              return item.id;
-            }
+            return origin?.sourceKey == sourceKey && origin?.id == id;
+          });
+          if (matches.length > 1 || res.total > res.items.length) return null;
+          if (matches.isNotEmpty) {
+            if (server != Nas.current) return null;
+            indexSeries(matches);
+            return matches.single.id;
           }
         } catch (_) {
           failed = true;
@@ -259,28 +265,35 @@ class NasLibrary {
     try {
       final roots = await server.libraries();
       final matched = <String, String>{};
-      if (server.indexed) {
-        for (final root in roots.keys) {
+      final names = <String, String>{};
+      void remember(String id, String series) {
+        final key = 'jm:$id';
+        final previous = matched[key];
+        matched[key] = previous == null || previous == series ? series : '';
+      }
+
+      for (final root in roots.keys) {
+        if (server.indexed) {
           final items = await server.jmIndex(root);
           for (final pair in items.entries) {
-            matched.putIfAbsent('jm:' + pair.key, () => pair.value);
+            remember(pair.key, pair.value);
           }
-        }
-        if (server != Nas.current) return;
-        final index = Map<String, dynamic>.from(
-          appdata.implicitData[_indexKey] ?? {},
-        );
-        index.removeWhere((k, v) => k.startsWith('jm:'));
-        appdata.implicitData[_indexKey] = index..addAll(matched);
-      } else
-        for (final root in roots.keys) {
-          for (var page = 0; ; page++) {
-            final res = await server.listSeries(root, page: page, size: 60);
+        } else {
+          await for (final item in server.allSeries(root)) {
             if (server != Nas.current) return;
-            indexSeries(res.items);
-            if (res.items.length < 60 || (page + 1) * 60 >= res.total) break;
+            names[item.id] = item.name;
+            final origin = originOfName(item.name);
+            if (origin != null) remember(origin.id, item.id);
           }
         }
+      }
+      if (server != Nas.current) return;
+      final index = Map<String, dynamic>.from(
+        appdata.implicitData[_indexKey] ?? {},
+      );
+      index.removeWhere((k, _) => k.startsWith('jm:'));
+      appdata.implicitData[_indexKey] = index..addAll(matched);
+      if (!server.indexed) appdata.implicitData[_namesKey] = names;
       appdata.implicitData[_indexAtKey] = DateTime.now().millisecondsSinceEpoch;
       appdata.writeImplicitData();
       migrateHistories();
