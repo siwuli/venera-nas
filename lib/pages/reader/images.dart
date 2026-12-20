@@ -646,8 +646,13 @@ class _GalleryModeState extends State<_GalleryMode>
       return await File(imageKey.substring(7)).readAsBytes();
     } else {
       return (await CacheManager().findCache(
-        "$imageKey@${context.reader.type.sourceKey}@${context.reader.cid}@${context.reader.eid}",
-      ))!.readAsBytes();
+        ImageDownloader.cacheKey(
+          imageKey,
+          context.reader.type.sourceKey,
+          context.reader.cid,
+          context.reader.eid,
+        ),
+      ))?.readAsBytes();
     }
   }
 
@@ -1230,8 +1235,13 @@ class _ContinuousModeState extends State<_ContinuousMode>
       return await File(imageKey.substring(7)).readAsBytes();
     } else {
       return (await CacheManager().findCache(
-        "$imageKey@${context.reader.type.sourceKey}@${context.reader.cid}@${context.reader.eid}",
-      ))!.readAsBytes();
+        ImageDownloader.cacheKey(
+          imageKey,
+          context.reader.type.sourceKey,
+          context.reader.cid,
+          context.reader.eid,
+        ),
+      ))?.readAsBytes();
     }
   }
 

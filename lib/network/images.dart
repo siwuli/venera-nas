@@ -13,12 +13,27 @@ import 'package:venera/network/nas_library.dart';
 import 'app_dio.dart';
 
 abstract class ImageDownloader {
+  static String cacheKey(
+    String url,
+    String? sourceKey,
+    String? cid, [
+    String? eid,
+  ]) {
+    final key =
+        "$url@$sourceKey${cid != null ? '@$cid' : ''}${eid != null ? '@$eid' : ''}";
+    if (sourceKey != NasLibrary.sourceKey && !url.startsWith('nas://')) {
+      return key;
+    }
+    return 'nas@${Nas.current?.cacheScope ?? 'offline'}@$key';
+  }
+
   static Stream<ImageDownloadProgress> loadThumbnail(
     String url,
     String? sourceKey, [
     String? cid,
   ]) async* {
-    final cacheKey = "$url@$sourceKey${cid != null ? '@$cid' : ''}";
+    final connection = Nas.current;
+    final cacheKey = ImageDownloader.cacheKey(url, sourceKey, cid);
     final libraryCover = NasLibrary.parseSeriesId(url);
     if (sourceKey == NasLibrary.sourceKey || libraryCover != null) {
       final cache = await CacheManager().findCache(cacheKey);
@@ -36,7 +51,8 @@ abstract class ImageDownloader {
           : libraryCover;
       final data = seriesId == null
           ? null
-          : await Nas.current?.seriesThumbnail(seriesId);
+          : await connection?.seriesThumbnail(seriesId);
+      if (connection != Nas.current) throw '服务器已切换';
       if (data == null || data.isEmpty) {
         throw "Error: Empty response body.";
       }
@@ -145,14 +161,16 @@ abstract class ImageDownloader {
     String cid,
     String eid,
   ) {
-    final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
+    final cacheKey = ImageDownloader.cacheKey(imageKey, sourceKey, cid, eid);
     if (_loadingImages.containsKey(cacheKey)) {
       return _loadingImages[cacheKey]!.stream;
     }
     final stream = _StreamWrapper<ImageDownloadProgress>(
       _loadComicImage(imageKey, sourceKey, cid, eid),
       (wrapper) {
-        _loadingImages.remove(cacheKey);
+        if (identical(_loadingImages[cacheKey], wrapper)) {
+          _loadingImages.remove(cacheKey);
+        }
       },
     );
     _loadingImages[cacheKey] = stream;
@@ -182,7 +200,8 @@ abstract class ImageDownloader {
     String eid, {
     bool server = false,
   }) async* {
-    final cacheKey = "$imageKey@$sourceKey@$cid@$eid";
+    final cacheKey = ImageDownloader.cacheKey(imageKey, sourceKey, cid, eid);
+    final connection = Nas.current;
     final libraryPage = NasLibrary.parsePageKey(imageKey);
     if (sourceKey == NasLibrary.sourceKey || libraryPage != null) {
       final cache = server ? null : await CacheManager().findCache(cacheKey);
@@ -198,10 +217,11 @@ abstract class ImageDownloader {
       if (libraryPage == null) {
         throw "Error: Empty response body.";
       }
-      final data = await Nas.current?.bookPage(
+      final data = await connection?.bookPage(
         libraryPage.bookId,
         libraryPage.page,
       );
+      if (connection != Nas.current) throw '服务器已切换';
       if (data == null || data.isEmpty) {
         throw "Error: Empty response body.";
       }

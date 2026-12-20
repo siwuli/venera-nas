@@ -13,12 +13,12 @@ class CachedImageProvider
   /// Image provider for normal image.
   ///
   /// [url] is the url of the image. Local file path is also supported.
-  const CachedImageProvider(this.url, {
+  CachedImageProvider(this.url, {
     this.headers,
     this.sourceKey,
     this.cid,
     this.fallbackToLocalCover = false,
-  });
+  }) : key = ImageDownloader.cacheKey(url, sourceKey, cid);
 
   final String url;
 
@@ -88,5 +88,5 @@ class CachedImageProvider
   }
 
   @override
-  String get key => url + (sourceKey ?? "") + (cid ?? "");
+  final String key;
 }

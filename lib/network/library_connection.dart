@@ -14,6 +14,12 @@ class LibraryConnection {
   void Function()? onIdentityResolved;
   String get identity => this['serverId'];
 
+  // Scope image keys to the verified storage, never to credentials. Until
+  // identification succeeds, endpoints must stay isolated from each other.
+  String get cacheScope => identity.isNotEmpty
+      ? identity
+      : 'endpoint:${sha256.convert(utf8.encode(jsonEncode([bridge, url, dav])))}';
+
   bool sameStorage(LibraryConnection other) {
     if (bridge != other.bridge) return false;
     if (identity.isNotEmpty && other.identity.isNotEmpty) {

@@ -895,17 +895,23 @@ class _ReaderScaffoldState extends State<_ReaderScaffold> {
   /// Returns (imageIndex, imageData) or null if cancelled.
   Future<(int, Uint8List)?> selectImageToData() async {
     var i = await selectImage();
-    if (i == null) {
-      return null;
-    }
-    var imageKey = context.reader.images![i];
+    if (!mounted || i == null) return null;
+    final imageKey = context.reader.images?.elementAtOrNull(i);
+    if (imageKey == null) return null;
     Uint8List data;
     if (imageKey.startsWith("file://")) {
       data = await File(imageKey.substring(7)).readAsBytes();
     } else {
-      data = await (await CacheManager().findCache(
-        "$imageKey@${context.reader.type.sourceKey}@${context.reader.cid}@${context.reader.eid}",
-      ))!.readAsBytes();
+      final file = await CacheManager().findCache(
+        ImageDownloader.cacheKey(
+          imageKey,
+          context.reader.type.sourceKey,
+          context.reader.cid,
+          context.reader.eid,
+        ),
+      );
+      if (file == null) return null;
+      data = await file.readAsBytes();
     }
     return (i, data);
   }

@@ -114,6 +114,21 @@ void main() {
     'serverId': 'bridge:two',
   });
   check(
+    a.cacheScope == b.cacheScope && a.cacheScope != c.cacheScope,
+    'image cache survives URL changes and separates different servers',
+  );
+  final endpoint = LibraryConnection({
+    'url': 'https://a.invalid',
+    'token': 'secret',
+  });
+  check(
+    endpoint.cacheScope !=
+            LibraryConnection({'url': 'https://other.invalid'}).cacheScope &&
+        !endpoint.cacheScope.contains('secret') &&
+        !endpoint.cacheScope.contains('a.invalid'),
+    'unidentified endpoints stay separate without exposing connection details',
+  );
+  check(
     a.sameStorage(b) && !a.sameStorage(c),
     'identity survives URL changes and isolates other servers',
   );

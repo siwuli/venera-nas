@@ -12,7 +12,8 @@ class HistoryImageProvider
   /// Image provider for normal image.
   ///
   /// [url] is the url of the image. Local file path is also supported.
-  const HistoryImageProvider(this.history);
+  HistoryImageProvider(this.history)
+      : key = ImageDownloader.cacheKey(history.cover, history.sourceKey, history.id);
 
   final History history;
 
@@ -34,7 +35,7 @@ class HistoryImageProvider
     }
     await for (var progress in ImageDownloader.loadThumbnail(
       url,
-      history.type.sourceKey,
+      history.sourceKey,
       history.id,
     )) {
       checkStop();
@@ -55,5 +56,5 @@ class HistoryImageProvider
   }
 
   @override
-  String get key => "history${history.id}${history.type.value}";
+  final String key;
 }

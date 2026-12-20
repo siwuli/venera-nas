@@ -2,6 +2,7 @@ import 'dart:async' show Future;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/network/nas.dart';
+import 'package:venera/network/library_connection.dart';
 import 'base_image_provider.dart';
 import 'library_image_provider.dart' as image_provider;
 
@@ -10,15 +11,15 @@ enum LibraryImageKind { seriesThumbnail, bookThumbnail, page }
 /// Loads a thumbnail or page from the configured Komga / bridge server.
 class LibraryImageProvider
     extends BaseImageProvider<image_provider.LibraryImageProvider> {
-  const LibraryImageProvider.seriesThumbnail(this.id)
+  LibraryImageProvider.seriesThumbnail(this.id)
     : kind = LibraryImageKind.seriesThumbnail,
       pageNumber = 0;
 
-  const LibraryImageProvider.bookThumbnail(this.id)
+  LibraryImageProvider.bookThumbnail(this.id)
     : kind = LibraryImageKind.bookThumbnail,
       pageNumber = 0;
 
-  const LibraryImageProvider.page(this.id, this.pageNumber)
+  LibraryImageProvider.page(this.id, this.pageNumber)
     : kind = LibraryImageKind.page;
 
   final LibraryImageKind kind;
@@ -26,7 +27,10 @@ class LibraryImageProvider
   final int pageNumber;
 
   @override
-  String get key => '${Nas.current?.url ?? ''}|${kind.name}|$id|$pageNumber';
+  late final String key =
+      '${_server?.cacheScope ?? ''}|${kind.name}|$id|$pageNumber';
+
+  final LibraryConnection? _server = Nas.current;
 
   @override
   Future<LibraryImageProvider> obtainKey(ImageConfiguration configuration) {
@@ -35,7 +39,7 @@ class LibraryImageProvider
 
   @override
   Future<Uint8List> load(chunkEvents, checkStop) async {
-    final server = Nas.current;
+    final server = _server;
     if (server == null) throw '请先配置下载服务器';
     switch (kind) {
       case LibraryImageKind.seriesThumbnail:
