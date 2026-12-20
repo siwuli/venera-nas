@@ -495,24 +495,6 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     }
   }
 
-  LibraryBook? _nextBook() {
-    if (_books.isEmpty) return null;
-    LibraryBook? latest;
-    for (final b in _books) {
-      if (b.hasProgress && !b.completed) {
-        if (latest == null ||
-            (b.readDate ?? '').compareTo(latest.readDate ?? '') > 0) {
-          latest = b;
-        }
-      }
-    }
-    if (latest != null) return latest;
-    for (final b in _books) {
-      if (!b.completed) return b;
-    }
-    return _books.first;
-  }
-
   Future<void> _open(LibraryBook book) async {
     final series = _series;
     if (series == null || _books.isEmpty) return;
@@ -582,7 +564,7 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     String title,
   ) {
     final series = _series;
-    final next = _nextBook();
+    final next = nextLibraryBook(_books);
     final children = <Widget>[];
     if (series != null) {
       children.add(

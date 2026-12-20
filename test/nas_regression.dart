@@ -85,6 +85,31 @@ void main() {
     'media': {'pagesCount': 18},
     'readProgress': {'page': 12, 'lastModified': '2026-10-01T10:00:00Z'},
   });
+  final older = LibraryBook.fromJson({
+    'id': 'earlier',
+    'readProgress': {'page': 5, 'readDate': '2026-10-01T14:00:00+08:00'},
+  });
+  final later = LibraryBook.fromJson({
+    'id': 'later',
+    'readProgress': {
+      'page': 3,
+      'readDate': '',
+      'lastModified': '2026-10-01T12:00:00Z',
+    },
+  });
+  check(
+    nextLibraryBook([older, progress, later]) == later,
+    'empty read dates fall back to the last modification across time zones',
+  );
+  final completed = LibraryBook.fromJson({
+    'readProgress': {'completed': true},
+  });
+  check(
+    nextLibraryBook([completed, five]) == five &&
+        nextLibraryBook([completed]) == completed &&
+        nextLibraryBook([]) == null,
+    'finished books are only reopened when all chapters are complete',
+  );
   final cached = LibraryBook.fromCache(progress.toCache());
   check(
     cached.resumePage == 12 &&

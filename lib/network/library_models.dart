@@ -86,6 +86,12 @@ class LibraryBook {
     final rp = j['readProgress'];
     final m = media is Map ? media : const {};
     final p = rp is Map ? rp : const {};
+    final readDate = [p['readDate'], p['lastModified']]
+        .whereType<String>()
+        .firstWhere(
+          (value) => DateTime.tryParse(value) != null,
+          orElse: () => '',
+        );
     return LibraryBook(
       id: '${j['id'] ?? ''}',
       name: '${j['name'] ?? ''}'.trim(),
@@ -93,7 +99,7 @@ class LibraryBook {
       pages: _toInt(m['pagesCount']),
       page: p['page'] is num ? (p['page'] as num).toInt() : null,
       completed: p['completed'] == true,
-      readDate: (p['readDate'] ?? p['lastModified'])?.toString(),
+      readDate: readDate.isEmpty ? null : readDate,
     );
   }
 
@@ -162,6 +168,25 @@ int sourceChapterNumber(Map<String, dynamic> book) {
     return 0;
   }
   return number.toInt();
+}
+
+/// Use chronological order across time zones. A completed chapter should
+/// not take precedence over an in-progress chapter.
+LibraryBook? nextLibraryBook(List<LibraryBook> books) {
+  LibraryBook? latest;
+  DateTime? lastRead;
+  for (final book in books) {
+    if (book.completed || !book.hasProgress) continue;
+    final time = DateTime.tryParse(book.readDate ?? '');
+    if (latest == null ||
+        (time != null && (lastRead == null || time.isAfter(lastRead)))) {
+      latest = book;
+      lastRead = time;
+    }
+  }
+  return latest ??
+      books.where((book) => !book.completed).firstOrNull ??
+      books.firstOrNull;
 }
 
 /// Never substitute a different chapter's last recorded page count.
