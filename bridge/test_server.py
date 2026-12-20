@@ -163,11 +163,29 @@ class TestBridge(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.b.fetch({"url": "http://127.0.0.1/", "headers": {}})
 
-    @unittest.skipIf(os.name == "nt", "symlink creation may require elevation")
-    def test_symlink(self):
-        (self.root / "link").symlink_to(self.root.parent, target_is_directory=True)
+    def make_directory_link(self, link, target):
+        if os.name == "nt":
+            # Directory junctions do not require the symlink privilege.
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+
+    def test_linked_directory(self):
+        destination = self.root / "other"
+        destination.mkdir()
+        self.make_directory_link(self.root / "link", destination)
         with self.assertRaises(ValueError):
             self.begin(path="link/sub")
+        self.assertEqual(list(destination.iterdir()), [])
+
+    def test_linked_library_root(self):
+        link = self.root.parent / "Alias"
+        self.make_directory_link(link, self.root)
+        self.b.C["roots"]["Alias"] = {"name": "Alias", "id": "other"}
+        self.assertNotIn("Alias", self.b.route("/libraries", b"")["roots"])
+        with self.assertRaises(ValueError):
+            self.begin(root="Alias")
 
     def test_resume_finish(self):
         key = self.begin()["key"]

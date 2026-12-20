@@ -46,13 +46,18 @@ def component(s):
     return s
 
 
+def linked_directory(path):
+    # Windows directory junctions also redirect writes, but are not symlinks.
+    return path.is_symlink() or (os.name == "nt" and path.is_junction())
+
+
 def target(m):
     root = BASE / component(m["root"])
-    require(root.name in C["roots"] and root.is_dir() and not root.is_symlink())
+    require(root.name in C["roots"] and root.is_dir() and not linked_directory(root))
     d = root
     for s in m["path"].split("/"):
         d /= component(s)
-        require(not d.is_symlink() and (not d.exists() or d.is_dir()))
+        require(not linked_directory(d) and (not d.exists() or d.is_dir()))
     require(
         len(d.parts) - len(root.parts) <= 10
         and d.resolve().is_relative_to(root.resolve())
@@ -578,7 +583,7 @@ def route(path, b):
             "roots": {
                 k: v["name"]
                 for k, v in C["roots"].items()
-                if (BASE / component(k)).is_dir() and not (BASE / k).is_symlink()
+                if (BASE / component(k)).is_dir() and not linked_directory(BASE / k)
             },
         }
     if path == "/library/jm-index":
