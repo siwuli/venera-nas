@@ -16,7 +16,11 @@ import 'package:venera/utils/translations.dart';
 import 'io.dart';
 
 class DataSync with ChangeNotifier {
+  // A CLI command runs one explicit operation and has no window or lifecycle.
+  static bool headless = false;
+
   DataSync._() {
+    if (headless) return;
     if (isEnabled) {
       downloadData();
     }
@@ -77,6 +81,7 @@ class DataSync with ChangeNotifier {
   String? get lastError => _lastError;
 
   bool get isEnabled {
+    if (headless) return false;
     var config = appdata.settings['webdav'];
     var autoSync = appdata.implicitData['webdavAutoSync'] ?? false;
     return autoSync && config is List && config.isNotEmpty;
@@ -114,7 +119,8 @@ class DataSync with ChangeNotifier {
         return const Res.error('Invalid WebDAV configuration');
       }
       if (config.isEmpty) {
-        return const Res(true);
+        _lastError = 'WebDAV is not configured';
+        return const Res.error('WebDAV is not configured');
       }
       String url = config[0];
       String user = config[1];
@@ -186,7 +192,8 @@ class DataSync with ChangeNotifier {
         return const Res.error('Invalid WebDAV configuration');
       }
       if (config.isEmpty) {
-        return const Res(true);
+        _lastError = 'WebDAV is not configured';
+        return const Res.error('WebDAV is not configured');
       }
       String url = config[0];
       String user = config[1];

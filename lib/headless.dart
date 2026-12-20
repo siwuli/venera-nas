@@ -29,7 +29,8 @@ Future<void> runHeadlessMode(List<String> args) async {
     exit(1);
   }
 
-  // Need to initialize the app for some features to work
+  // Avoid starting an automatic download before an explicit CLI upload.
+  DataSync.headless = true;
   await init();
 
   var command = args[commandIndex];
@@ -37,16 +38,29 @@ Future<void> runHeadlessMode(List<String> args) async {
 
   switch (command) {
     case 'webdav':
-      if (subCommand == 'up') {
-        cliPrint({'status': 'running', 'message': 'Uploading WebDAV data...'});
-        await DataSync().uploadData(manual: true);
-        cliPrint({'status': 'success', 'message': 'Upload complete.'});
-      } else if (subCommand == 'down') {
-        cliPrint({'status': 'running', 'message': 'Downloading WebDAV data...'});
-        await DataSync().downloadData();
-        cliPrint({'status': 'success', 'message': 'Download complete.'});
-      } else {
+      if (subCommand != 'up' && subCommand != 'down') {
         cliPrint({'status': 'error', 'message': 'Invalid webdav command. Use "up" or "down".'});
+        exit(1);
+      }
+      final upload = subCommand == 'up';
+      cliPrint({
+        'status': 'running',
+        'message': upload ? 'Uploading WebDAV data...' : 'Downloading WebDAV data...',
+      });
+      try {
+        final result = upload
+            ? await DataSync().uploadData(manual: true)
+            : await DataSync().downloadData();
+        if (result.error) {
+          cliPrint({'status': 'error', 'message': result.errorMessage});
+          exit(1);
+        }
+        cliPrint({
+          'status': 'success',
+          'message': upload ? 'Upload complete.' : 'Download complete.',
+        });
+      } catch (e) {
+        cliPrint({'status': 'error', 'message': e.toString()});
         exit(1);
       }
       break;
