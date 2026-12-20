@@ -239,20 +239,15 @@ def fetch(item):
 
 def scan(root):
     try:
-        s = requests.Session()
-        s.trust_env = False
         lib = C["roots"][root].get("id")
         if not lib or not C.get("komga_url"):
             return
-        if C.get("api_key"):
-            s.headers["X-API-Key"] = C["api_key"]
-        elif C.get("auth"):
-            s.auth = tuple(C["auth"])
-        base = C["komga_url"].rstrip("/")
-        res = s.post(
-            f"{base}/api/v1/libraries/{lib}/scan", timeout=12, allow_redirects=False
-        )
-        require(res.status_code in (200, 202, 204))
+        s, base = komga()
+        with s:
+            res = s.post(
+                f"{base}/api/v1/libraries/{lib}/scan", timeout=12, allow_redirects=False
+            )
+            require(res.status_code in (200, 202, 204))
         invalidate_index(root)
         # Komga accepts the scan before it has imported the files.
         for delay in (2, 6, 20):
@@ -637,14 +632,15 @@ def route(path, b):
                         )
                 params["search"] = search[:100]
         s, base = komga()
-        res = s.get(
-            f"{base}/api/v1/series",
-            params=params,
-            timeout=12,
-            allow_redirects=False,
-        )
-        require(res.status_code == 200)
-        data = res.json()
+        with s:
+            res = s.get(
+                f"{base}/api/v1/series",
+                params=params,
+                timeout=12,
+                allow_redirects=False,
+            )
+            require(res.status_code == 200)
+            data = res.json()
         require(isinstance(data, dict))
         content = data.get("content", [])
         require(isinstance(content, list))
@@ -658,21 +654,22 @@ def route(path, b):
     if match:
         series_id = match.group(1)
         s, base = komga()
-        res = s.get(
-            f"{base}/api/v1/series/{series_id}",
-            timeout=12,
-            allow_redirects=False,
-        )
-        require(res.status_code == 200)
-        series = res.json()
-        require(isinstance(series, dict))
-        res = s.get(
-            f"{base}/api/v1/series/{series_id}/books?unpaged=true&sort=number,asc",
-            timeout=12,
-            allow_redirects=False,
-        )
-        require(res.status_code == 200)
-        books = res.json()
+        with s:
+            res = s.get(
+                f"{base}/api/v1/series/{series_id}",
+                timeout=12,
+                allow_redirects=False,
+            )
+            require(res.status_code == 200)
+            series = res.json()
+            require(isinstance(series, dict))
+            res = s.get(
+                f"{base}/api/v1/series/{series_id}/books?unpaged=true&sort=number,asc",
+                timeout=12,
+                allow_redirects=False,
+            )
+            require(res.status_code == 200)
+            books = res.json()
         if isinstance(books, dict):
             books = books.get("content")
         require(isinstance(books, list))
@@ -709,13 +706,14 @@ def route(path, b):
             payload["completed"] = completed
         require(payload)
         s, base = komga()
-        res = s.patch(
-            f"{base}/api/v1/books/{match.group(1)}/read-progress",
-            json=payload,
-            timeout=12,
-            allow_redirects=False,
-        )
-        require(res.status_code in (200, 204))
+        with s:
+            res = s.patch(
+                f"{base}/api/v1/books/{match.group(1)}/read-progress",
+                json=payload,
+                timeout=12,
+                allow_redirects=False,
+            )
+            require(res.status_code in (200, 204))
         return {"state": "saved"}
     if path == "/begin":
         m = json.loads(b)

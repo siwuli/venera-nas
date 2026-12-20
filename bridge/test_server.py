@@ -53,6 +53,9 @@ class FakeSession(Managed):
     def get(self, url, **kwargs):
         return self._call("GET", url, **kwargs)
 
+    def post(self, url, **kwargs):
+        return self._call("POST", url, **kwargs)
+
     def patch(self, url, **kwargs):
         return self._call("PATCH", url, **kwargs)
 
@@ -320,6 +323,29 @@ class TestBridge(unittest.TestCase):
         self.use_session(FakeResponse({"content": [{"id": "a", "name": "A"}]}))
         result = self.b.route("/library/series", b'{"root":"Books"}')
         self.assertEqual(result["totalElements"], 1)
+
+    def test_komga_sessions_closed_on_success_and_failure(self):
+        for path, payload, responses in (
+            ("/library/series", {"root": "Books"}, [FakeResponse({"content": []})]),
+            ("/library/series/abc", {}, [FakeResponse({}), FakeResponse([])]),
+            ("/library/progress/abc", {"page": 1}, [FakeResponse(status_code=204)]),
+        ):
+            with self.subTest(path=path):
+                session = self.use_session(*responses)
+                self.b.route(path, json.dumps(payload))
+                self.assertTrue(session.closed)
+                session = self.use_session(FakeResponse(status_code=503))
+                with self.assertRaises(ValueError):
+                    self.b.route(path, json.dumps(payload))
+                self.assertTrue(session.closed)
+
+    def test_scan_releases_its_session(self):
+        session = self.use_session(FakeResponse(status_code=202))
+        with patch.object(self.b.threading, "Timer"):
+            self.b.scan("Books")
+        self.assertEqual(session.calls[0][0], "POST")
+        self.assertTrue(session.closed)
+        self.assertEqual(self.b.versions["Books"], 1)
 
     def test_library_series(self):
         raw = {
