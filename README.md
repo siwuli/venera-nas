@@ -49,6 +49,12 @@ Bridge 为每个库分页建立 JM 编号索引。可搜索纯数字或带 JM �
 * API Key 需要读取库的权限。即时扫描通常需要管理员权限，无法触发时请在 Komga 手动扫描或等待定时扫描。检查 WebDAV 写入路径和 Komga 扫描路径是否一致。
 * 服务器凭据保存在应用私有文件内，不进入 Venera 自带的导出或 WebDAV 备份。下载用 WebDAV 和原版「数据同步」是两套设置。
 
+### 升级和数据备份
+
+* 升级前建议手动导出应用数据。首次打开会按图源和漫画编号迁移现有历史记录。旧版未按服务器区分的图片需要联网重新缓存。损坏的设置文件会保留在应用目录，文件名带有 `.corrupt-` 和时间戳。
+* 「数据同步」只管理 `天数-版本号.venera` 格式的备份。上传成功并保存本地版本后再清理旧文件，正常保留最多 10 份。远端版本较新时会暂停自动上传，请根据需要选择下载或手动上传。手动上传会保留尚未下载的最新远端版本。
+* 自动生成的同步包排除 WebDAV 登录信息。手动导出用于迁移，可能含账号和 Cookie。请妥善保管备份。
+
 ## 运行接收服务
 
 服务使用 Python 3.12 和 requests。以下示例使用 Docker Compose。将代码仓库的 bridge 目录作为工作目录。
@@ -84,14 +90,23 @@ openssl x509 -in config/tls.pem -noout -fingerprint -sha256
 
 本次 ARM64 发行包沿用上游同版本的 Android 原生库和资源，重新编译 Dart AOT 和签名。详见 [发行构建说明](tool/BUILD.md)。仅 Android ARM64 做过真机验证。其他平台没有验证。
 
+在项目根目录运行以下命令。独立 Dart 测试需要系统 SQLite，Windows 使用系统自带的 `winsqlite3.dll`。接收服务测试使用 Python 3.12，请在虚拟环境中安装与 `bridge/Dockerfile` 相同的 `requests>=2.32.4,<3`。
+
 ```sh
+set -e
+dart analyze lib test tool
+flutter test
+for script in test/*.dart; do
+  case "$script" in
+    *_test.dart) continue ;;
+  esac
+  dart "$script"
+done
 dart --enable-asserts tool/nas_smoke.dart /tmp/venera-smoke.cbz
-dart test/nas_regression.dart
-cd bridge
-python3 -m unittest -v
+python3 -m unittest discover -s bridge -v
 ```
 
-第一个测试用回环服务器模拟 Komga 和 WebDAV，检查凭据分流、流式写入、重名跳过和扫描调用。Dart 回归测试检查稀疏章节、续读、补齐与连接身份。Python 测试使用临时目录检查路径限制、取消、续传、归档及大型书库索引。未对所有图源和 WebDAV 实现做兼容性测试。
+`flutter test` 验证队列关闭和并发读写。独立 Dart 测试覆盖历史记录迁移、备份恢复、稀疏章节、续读、图片大小、缓存隔离、分页和 WebDAV 上传。冒烟测试通过回环服务器模拟 Komga 和 WebDAV，生成可检查的 CBZ。Python 测试使用临时目录检查路径限制、取消、续传、归档及大型书库索引。测试不会访问真实书库。
 
 ## 许可
 
