@@ -48,3 +48,18 @@ Future<void> writeSnapshot(File file, String data) async {
     await stage.delete(recursive: true);
   }
 }
+
+/// Serialize a stable copy for the archive without advancing the local
+/// version. Manual exports preserve all settings for device migration.
+String exportSettings(Map<String, dynamic> data, {int? syncVersion}) {
+  if (syncVersion == null) return jsonEncode(data);
+  final settings = Map<String, dynamic>.from(data['settings']);
+  final excluded = settings['disableSyncFields'] as String? ?? '';
+  for (final field in excluded.split(',')) {
+    settings.remove(field.trim());
+  }
+  // Never send the backup account credentials in an automatic backup.
+  settings.remove('webdav');
+  settings['dataVersion'] = syncVersion;
+  return jsonEncode({...data, 'settings': settings});
+}

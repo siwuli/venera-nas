@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:sqlite3/sqlite3.dart';
+import 'package:uuid/uuid.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/backup_database.dart';
@@ -18,34 +19,37 @@ import 'package:zip_flutter/zip_flutter.dart';
 
 import 'io.dart';
 
-Future<File> exportAppData([bool sync = true]) async {
-  var time = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-  var cacheFilePath = FilePath.join(App.cachePath, '$time.venera');
-  var cacheFile = File(cacheFilePath);
-  var dataPath = App.dataPath;
-  if (await cacheFile.exists()) {
-    await cacheFile.delete();
-  }
+Future<File> exportAppData({int? syncVersion}) async {
+  final path = FilePath.join(App.cachePath, '${const Uuid().v4()}.venera');
+  final cacheFile = File(path);
+  final dataPath = App.dataPath;
   await HistoryManager().pendingWrites;
-  await Isolate.run(() {
-    var zipFile = ZipFile.open(cacheFilePath);
-    var historyFile = FilePath.join(dataPath, "history.db");
-    var localFavoriteFile = FilePath.join(dataPath, "local_favorite.db");
-    var appdata = FilePath.join(dataPath, sync ? "syncdata.json" : "appdata.json");
-    var cookies = FilePath.join(dataPath, "cookie.db");
-    zipFile.addFile("history.db", historyFile);
-    zipFile.addFile("local_favorite.db", localFavoriteFile);
-    zipFile.addFile("appdata.json", appdata);
-    zipFile.addFile("cookie.db", cookies);
-    for (var file
-        in Directory(FilePath.join(dataPath, "comic_source")).listSync()) {
-      if (file is File) {
-        zipFile.addFile("comic_source/${file.name}", file.path);
+  final settings = exportSettings(appdata.toJson(), syncVersion: syncVersion);
+  try {
+    await Isolate.run(() {
+      final zip = ZipFile.open(path);
+      try {
+        for (final name in ['history.db', 'local_favorite.db', 'cookie.db']) {
+          zip.addFile(name, FilePath.join(dataPath, name));
+        }
+        zip.addFileFromBytes('appdata.json', utf8.encode(settings));
+        final sourceDir = Directory(FilePath.join(dataPath, 'comic_source'));
+        if (sourceDir.existsSync()) {
+          for (final file in sourceDir.listSync(followLinks: false)) {
+            if (file is File) {
+              zip.addFile('comic_source/${file.name}', file.path);
+            }
+          }
+        }
+      } finally {
+        zip.close();
       }
-    }
-    zipFile.close();
-  });
-  return cacheFile;
+    });
+    return cacheFile;
+  } catch (_) {
+    await cacheFile.deleteIgnoreError();
+    rethrow;
+  }
 }
 
 Future<void> importAppData(File file, [bool checkVersion = false]) async {

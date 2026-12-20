@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:venera/foundation/json_store.dart';
@@ -5,6 +6,32 @@ import 'package:venera/foundation/json_store.dart';
 Future<void> main() async {
   final dir = await Directory.systemTemp.createTemp('snapshot-test-');
   try {
+    final data = {
+      'settings': {
+        'deviceId': 'device',
+        'disableSyncFields': 'theme, deviceId',
+        'dataVersion': 9,
+        'webdav': ['private'],
+        'theme': 'light',
+      },
+      'searchHistory': ['local'],
+    };
+    final manual = exportSettings(data);
+    final sync = jsonDecode(exportSettings(data, syncVersion: 10));
+    if (sync['settings']['dataVersion'] != 10 ||
+        [
+          'theme',
+          'deviceId',
+          'webdav',
+        ].any((key) => sync['settings'].containsKey(key)) ||
+        sync['searchHistory'].first != 'local' ||
+        manual != exportSettings(data) ||
+        !manual.contains('private')) {
+      throw StateError('backup changed local settings or exposed credentials');
+    }
+    print(
+      'PASS sync export filters credentials without changing local settings',
+    );
     final file = File('${dir.path}/appdata.json');
     final other = File('${dir.path}/implicitData.json');
     await writeSnapshot(other, '{"library":42}');

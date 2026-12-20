@@ -131,7 +131,7 @@ class DataSync with ChangeNotifier {
         appdata.settings['dataVersion']++;
         await appdata.saveData(false);
         var data = await exportAppData(
-            appdata.settings['disableSyncFields'].toString().isNotEmpty
+          syncVersion: appdata.settings['dataVersion'],
         );
         var time =
             (DateTime.now().millisecondsSinceEpoch ~/ 86400000).toString();

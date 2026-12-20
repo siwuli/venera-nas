@@ -25,25 +25,8 @@ class Appdata with Init {
     }
     _isSavingData = true;
     try {
-      var futures = <Future>[];
-      var json = toJson();
-      var data = jsonEncode(json);
-      var file = File(FilePath.join(App.dataPath, 'appdata.json'));
-      futures.add(writeSnapshot(file, data));
-
-      var disableSyncFields = json["settings"]["disableSyncFields"] as String;
-      if (disableSyncFields.isNotEmpty) {
-        var json4sync = jsonDecode(data);
-        List<String> customDisableSync = splitField(disableSyncFields);
-        for (var field in customDisableSync) {
-          json4sync["settings"].remove(field);
-        }
-        var data4sync = jsonEncode(json4sync);
-        var file4sync = File(FilePath.join(App.dataPath, 'syncdata.json'));
-        futures.add(writeSnapshot(file4sync, data4sync));
-      }
-
-      await Future.wait(futures);
+      final file = File(FilePath.join(App.dataPath, 'appdata.json'));
+      await writeSnapshot(file, jsonEncode(toJson()));
     } finally {
       _isSavingData = false;
     }

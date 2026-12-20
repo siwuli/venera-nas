@@ -117,9 +117,14 @@ class _AppSettingsState extends State<AppSettings> {
           title: "Export App Data".tl,
           callback: () async {
             var controller = showLoadingDialog(context);
-            var file = await exportAppData(false);
-            await saveFile(filename: "data.venera", file: file);
-            controller.close();
+            File? file;
+            try {
+              file = await exportAppData();
+              await saveFile(filename: "data.venera", file: file);
+            } finally {
+              await file?.deleteIgnoreError();
+              controller.close();
+            }
           },
           actionTitle: 'Export'.tl,
         ).toSliver(),
