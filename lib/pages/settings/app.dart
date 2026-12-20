@@ -418,8 +418,6 @@ class _WebdavSettingState extends State<_WebdavSetting> {
   void onAutoSyncChanged(bool value) {
     setState(() {
       autoSync = value;
-      appdata.implicitData['webdavAutoSync'] = value;
-      appdata.writeImplicitData();
     });
   }
 
@@ -566,54 +564,42 @@ class _WebdavSettingState extends State<_WebdavSetting> {
               child: Button.filled(
                 isLoading: isTesting,
                 onPressed: () async {
-                  var oldConfig = appdata.settings['webdav'];
-                  var oldAutoSync = appdata.implicitData['webdavAutoSync'];
-
-                  if (url.trim().isEmpty &&
+                  final sync = DataSync();
+                  if (isTesting || sync.isUploading || sync.isDownloading) {
+                    context.showMessage(message: "Syncing Data".tl);
+                    return;
+                  }
+                  final oldConfig = appdata.settings['webdav'];
+                  final oldFields = appdata.settings['disableSyncFields'];
+                  final empty = url.trim().isEmpty &&
                       user.trim().isEmpty &&
-                      pass.trim().isEmpty) {
-                    appdata.settings['webdav'] = [];
-                    appdata.implicitData['webdavAutoSync'] = false;
-                    appdata.writeImplicitData();
-                    appdata.saveData();
-                    context.showMessage(message: "Saved".tl);
-                    App.rootPop();
-                    return;
+                      pass.trim().isEmpty;
+                  final enable = !empty && autoSync;
+                  appdata.settings['webdav'] = empty ? [] : [url, user, pass];
+                  if (!empty) appdata.settings['disableSyncFields'] = disableSync;
+                  if (enable) {
+                    setState(() => isTesting = true);
+                    try {
+                      final result = upload
+                          ? await sync.uploadData(manual: true)
+                          : await sync.downloadData();
+                      if (result.error) throw result.errorMessage!;
+                    } catch (e) {
+                      appdata.settings['webdav'] = oldConfig;
+                      appdata.settings['disableSyncFields'] = oldFields;
+                      await appdata.saveData(false);
+                      if (!mounted) return;
+                      setState(() => isTesting = false);
+                      context.showMessage(message: e.toString());
+                      return;
+                    }
                   }
-
-                  appdata.settings['webdav'] = [url, user, pass];
-                  appdata.settings['disableSyncFields'] = disableSync;
-                  appdata.implicitData['webdavAutoSync'] = autoSync;
+                  appdata.implicitData['webdavAutoSync'] = enable;
                   appdata.writeImplicitData();
-
-                  if (!autoSync) {
-                    appdata.saveData();
-                    context.showMessage(message: "Saved".tl);
-                    App.rootPop();
-                    return;
-                  }
-
-                  setState(() {
-                    isTesting = true;
-                  });
-                  var testResult = upload
-                      ? await DataSync().uploadData(manual: true)
-                      : await DataSync().downloadData();
-                  if (testResult.error) {
-                    setState(() {
-                      isTesting = false;
-                    });
-                    appdata.settings['webdav'] = oldConfig;
-                    appdata.implicitData['webdavAutoSync'] = oldAutoSync;
-                    appdata.writeImplicitData();
-                    appdata.saveData();
-                    context.showMessage(message: testResult.errorMessage!);
-                    context.showMessage(message: "Saved Failed".tl);
-                  } else {
-                    appdata.saveData();
-                    context.showMessage(message: "Saved".tl);
-                    App.rootPop();
-                  }
+                  await appdata.saveData(false);
+                  if (!mounted) return;
+                  context.showMessage(message: "Saved".tl);
+                  App.rootPop();
                 },
                 child: Text("Continue".tl),
               ),
