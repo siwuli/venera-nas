@@ -40,8 +40,9 @@ Future<void> main() async {
     await run(fail: true);
     throw StateError('failed upload ignored');
   } on FormatException {
-    if (events.join() != 'write 10-11.venera')
+    if (events.join() != 'write 10-11.venera') {
       throw StateError('previous backup removed early');
+    }
   }
   print('PASS failed upload leaves all previous versions intact');
   events.clear();
@@ -59,6 +60,13 @@ Future<void> main() async {
     'PASS automatic upload defers to newer remote copies and manual override preserves them',
   );
   events.clear();
+  try {
+    await run(current: 0x7fffffffffffffff);
+    throw const FormatException('version overflow accepted');
+  } on StateError {
+    if (events.isNotEmpty) throw StateError('wrote an invalid backup version');
+  }
+  print('PASS maximum version does not wrap or remove existing data');
   final many = syncBackups([for (var i = 1; i <= 10; i++) '$i-$i.venera']);
   await run(existing: many);
   if (events.join(',') != 'write 10-11.venera,remove 10-10.venera') {
