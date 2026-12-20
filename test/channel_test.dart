@@ -2,6 +2,41 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:venera/utils/channel.dart';
 
 void main() {
+  test('each free slot releases only one waiting producer', () async {
+    final channel = Channel<int>(1);
+    await channel.push(1);
+    final second = channel.push(2);
+    final third = channel.push(3);
+    expect(await channel.pop(), 1);
+    await second;
+    expect(channel.currentSize, 1);
+    expect(await channel.pop(), 2);
+    await third;
+    expect(await channel.pop(), 3);
+    channel.close();
+  });
+
+  test('closing wakes waiters exactly once and keeps buffered items', () async {
+    final channel = Channel<int>(1);
+    await channel.push(1);
+    final waiting = channel.push(2);
+    channel.close();
+    channel.close();
+    await waiting;
+    expect(await channel.pop(), 1);
+    await channel.push(3);
+    expect(await channel.pop(), isNull);
+    expect(channel.currentSize, 0);
+  });
+
+  test('all pending readers finish when the channel closes', () async {
+    final channel = Channel<int>(1);
+    final readers = [channel.pop(), channel.pop()];
+    channel.close();
+    channel.close();
+    expect(await Future.wait(readers), [null, null]);
+  });
+
   test("1-1-1", () async {
     var channel = Channel<int>(1);
     await channel.push(1);
