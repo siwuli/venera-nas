@@ -597,7 +597,7 @@ class _WebdavSettingState extends State<_WebdavSetting> {
                     isTesting = true;
                   });
                   var testResult = upload
-                      ? await DataSync().uploadData()
+                      ? await DataSync().uploadData(manual: true)
                       : await DataSync().downloadData();
                   if (testResult.error) {
                     setState(() {

@@ -9,7 +9,7 @@ import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/network/app_dio.dart';
 import 'package:venera/utils/data.dart';
-import 'package:venera/utils/ext.dart';
+import 'package:venera/foundation/sync_backup.dart';
 import 'package:webdav_client/webdav_client.dart' hide File;
 import 'package:venera/utils/translations.dart';
 
@@ -96,7 +96,7 @@ class DataSync with ChangeNotifier {
     return List.from(config);
   }
 
-  Future<Res<bool>> uploadData() async {
+  Future<Res<bool>> uploadData({bool manual = false}) async {
     if (isDownloading) return const Res(true);
     if (_haveWaitingTask) return const Res(true);
     while (isUploading) {
@@ -128,29 +128,34 @@ class DataSync with ChangeNotifier {
       );
 
       try {
-        appdata.settings['dataVersion']++;
-        await appdata.saveData(false);
-        var data = await exportAppData(
-          syncVersion: appdata.settings['dataVersion'],
+        final entries = await client.readDir('/');
+        await publishBackup(
+          existing: syncBackups(
+            entries.where((e) => e.isDir != true).map((e) => e.name),
+          ),
+          day:
+              DateTime.now().millisecondsSinceEpoch ~/
+              Duration.millisecondsPerDay,
+          current: appdata.settings['dataVersion'],
+          manual: manual,
+          upload: (name, version) async {
+            final data = await exportAppData(syncVersion: version);
+            try {
+              await client.write(name, await data.readAsBytes());
+              appdata.settings['dataVersion'] = version;
+              await appdata.saveData(false);
+            } finally {
+              await data.deleteIgnoreError();
+            }
+          },
+          remove: (name) async {
+            try {
+              await client.remove(name);
+            } catch (e) {
+              Log.warning('Upload Data', 'Could not remove old backup: $e');
+            }
+          },
         );
-        var time =
-            (DateTime.now().millisecondsSinceEpoch ~/ 86400000).toString();
-        var filename = time;
-        filename += '-';
-        filename += appdata.settings['dataVersion'].toString();
-        filename += '.venera';
-        var files = await client.readDir('/');
-        files = files.where((e) => e.name!.endsWith('.venera')).toList();
-        var old = files.firstWhereOrNull((e) => e.name!.startsWith("$time-"));
-        if (old != null) {
-          await client.remove(old.name!);
-        }
-        if (files.length >= 10) {
-          files.sort((a, b) => a.name!.compareTo(b.name!));
-          await client.remove(files.first.name!);
-        }
-        await client.write(filename, await data.readAsBytes());
-        data.deleteIgnoreError();
         Log.info("Upload Data", "Data uploaded successfully");
         return const Res(true);
       } catch (e, s) {
@@ -195,26 +200,26 @@ class DataSync with ChangeNotifier {
       );
 
       try {
-        var files = await client.readDir('/');
-        files.sort((a, b) => b.name!.compareTo(a.name!));
-        var file = files.firstWhereOrNull((e) => e.name!.endsWith('.venera'));
+        final entries = await client.readDir('/');
+        final file = syncBackups(
+          entries.where((e) => e.isDir != true).map((e) => e.name),
+        ).firstOrNull;
         if (file == null) {
           throw 'No data file found';
         }
-        var version =
-            file.name!.split('-').elementAtOrNull(1)?.split('.').first;
-        if (version != null && int.tryParse(version) != null) {
-          var currentVersion = appdata.settings['dataVersion'];
-          if (currentVersion != null && int.parse(version) <= currentVersion) {
-            Log.info("Data Sync", 'No new data to download');
-            return const Res(true);
-          }
+        if (file.version <= appdata.settings['dataVersion']) {
+          Log.info("Data Sync", 'No new data to download');
+          return const Res(true);
         }
         Log.info("Data Sync", "Downloading data from WebDAV server");
-        var localFile = File(FilePath.join(App.cachePath, file.name!));
-        await client.read2File(file.name!, localFile.path);
-        await importAppData(localFile, true);
-        await localFile.delete();
+        final dir = await Directory(App.cachePath).createTemp('venera-sync-');
+        try {
+          final localFile = File(FilePath.join(dir.path, 'download.venera'));
+          await client.read2File(file.name, localFile.path);
+          await importAppData(localFile, true);
+        } finally {
+          await dir.deleteIgnoreError(recursive: true);
+        }
         Log.info("Data Sync", "Data downloaded successfully");
         return const Res(true);
       } catch (e, s) {

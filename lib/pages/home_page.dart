@@ -201,7 +201,7 @@ class _SyncDataWidgetState extends State<_SyncDataWidget>
                 IconButton(
                   icon: const Icon(Icons.cloud_upload_outlined),
                   onPressed: () async {
-                    DataSync().uploadData();
+                    DataSync().uploadData(manual: true);
                   },
                 ),
                 IconButton(
