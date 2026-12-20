@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import 'package:venera/foundation/app.dart';
+import 'package:venera/foundation/json_store.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/utils/data_sync.dart';
 import 'package:venera/utils/init.dart';
@@ -28,7 +29,7 @@ class Appdata with Init {
       var json = toJson();
       var data = jsonEncode(json);
       var file = File(FilePath.join(App.dataPath, 'appdata.json'));
-      futures.add(file.writeAsString(data));
+      futures.add(writeSnapshot(file, data));
 
       var disableSyncFields = json["settings"]["disableSyncFields"] as String;
       if (disableSyncFields.isNotEmpty) {
@@ -39,7 +40,7 @@ class Appdata with Init {
         }
         var data4sync = jsonEncode(json4sync);
         var file4sync = File(FilePath.join(App.dataPath, 'syncdata.json'));
-        futures.add(file4sync.writeAsString(data4sync));
+        futures.add(writeSnapshot(file4sync, data4sync));
       }
 
       await Future.wait(futures);
@@ -122,7 +123,7 @@ class Appdata with Init {
     _isSavingData = true;
     try {
       var file = File(FilePath.join(App.dataPath, 'implicitData.json'));
-      await file.writeAsString(jsonEncode(implicitData));
+      await writeSnapshot(file, jsonEncode(implicitData));
     } finally {
       _isSavingData = false;
     }
@@ -132,36 +133,27 @@ class Appdata with Init {
   Future<void> doInit() async {
     var dataPath = (await getApplicationSupportDirectory()).path;
     var file = File(FilePath.join(dataPath, 'appdata.json'));
-    if (!await file.exists()) {
-      return;
-    }
     try {
-      var json = jsonDecode(await file.readAsString());
-      for (var key in (json['settings'] as Map<String, dynamic>).keys) {
-        if (json['settings'][key] != null) {
-          settings[key] = json['settings'][key];
+      final data = await readSnapshot(file, validate: validateSettings);
+      if (data != null) {
+        final stored = data['settings'] as Map<String, dynamic>;
+        for (final entry in stored.entries) {
+          if (entry.value != null) settings[entry.key] = entry.value;
         }
+        searchHistory = List<String>.from(data['searchHistory'] ?? []);
       }
-      searchHistory = List.from(json['searchHistory']);
-    } catch (e) {
-      Log.error("Appdata", "Failed to load appdata", e);
-      Log.info("Appdata", "Resetting appdata");
-      file.deleteIgnoreError();
+    } on FormatException catch (e) {
+      Log.error("Appdata", "Kept damaged settings for recovery", e);
     }
     if ((settings["deviceId"] as String).isEmpty) {
       settings._data["deviceId"] = const Uuid().v4();
       await saveData(false);
     }
     try {
-      var implicitDataFile = File(FilePath.join(dataPath, 'implicitData.json'));
-      if (await implicitDataFile.exists()) {
-        implicitData = jsonDecode(await implicitDataFile.readAsString());
-      }
-    } catch (e) {
-      Log.error("Appdata", "Failed to load implicit data", e);
-      Log.info("Appdata", "Resetting implicit data");
-      var implicitDataFile = File(FilePath.join(dataPath, 'implicitData.json'));
-      implicitDataFile.deleteIgnoreError();
+      final cache = File(FilePath.join(dataPath, 'implicitData.json'));
+      implicitData = await readSnapshot(cache) ?? {};
+    } on FormatException catch (e) {
+      Log.error("Appdata", "Kept damaged implicit data for recovery", e);
     }
   }
 }
