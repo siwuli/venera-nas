@@ -29,6 +29,8 @@ Future<void> main() async {
       '[]',
       '{"settings":{},"searchHistory":[0]}',
       '{"settings":{"deviceId":false}}',
+      '{"settings":{"dataVersion":"4"}}',
+      '{"settings":{"disableSyncFields":[]}}',
     ]) {
       await writeSnapshot(file, broken);
       try {

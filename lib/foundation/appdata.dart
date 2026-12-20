@@ -96,7 +96,7 @@ class Appdata with Init {
   ];
 
   /// Sync data from another device
-  void syncData(Map<String, dynamic> data) {
+  Future<void> syncData(Map<String, dynamic> data) async {
     if (data['settings'] is Map) {
       var settings = data['settings'] as Map<String, dynamic>;
 
@@ -111,7 +111,7 @@ class Appdata with Init {
       }
     }
     searchHistory = List.from(data['searchHistory'] ?? []);
-    saveData();
+    await saveData();
   }
 
   var implicitData = <String, dynamic>{};

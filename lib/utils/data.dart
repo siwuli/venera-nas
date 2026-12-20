@@ -10,6 +10,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/history.dart';
+import 'package:venera/foundation/json_store.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/utils/ext.dart';
@@ -62,14 +63,12 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
     if (appdataFile.existsSync()) {
       data =
           jsonDecode(await appdataFile.readAsString()) as Map<String, dynamic>;
+      validateSettings(data);
       if (checkVersion) {
         final version = data['settings']?['dataVersion'];
         if (version is int && version <= appdata.settings['dataVersion']) {
           return;
         }
-      }
-      if (data['searchHistory'] != null && data['searchHistory'] is! List) {
-        throw const FormatException('备份搜索记录格式错误');
       }
     }
     checkBackupDatabase(historyFile, table: 'history');
@@ -110,7 +109,6 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
         },
       );
     }
-    if (data != null) appdata.syncData(data);
     final sources = Directory(FilePath.join(cacheDirPath, 'comic_source'));
     if (sources.existsSync()) {
       await installSources(
@@ -119,6 +117,7 @@ Future<void> importAppData(File file, [bool checkVersion = false]) async {
         reload: () async => await ComicSourceManager().reload(),
       );
     }
+    if (data != null) await appdata.syncData(data);
   } finally {
     cacheDir.deleteIgnoreError(recursive: true);
   }
