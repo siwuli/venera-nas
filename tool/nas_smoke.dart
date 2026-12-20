@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
-import '../lib/network/library_connection.dart';
-import '../lib/network/cbz_stream.dart';
+import 'package:venera/network/library_connection.dart';
+import 'package:venera/network/cbz_stream.dart';
 
 Future<void> main(List<String> args) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

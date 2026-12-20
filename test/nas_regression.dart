@@ -1,5 +1,5 @@
-import '../lib/network/library_models.dart';
-import '../lib/network/library_connection.dart';
+import 'package:venera/network/library_models.dart';
+import 'package:venera/network/library_connection.dart';
 
 void check(bool ok, String label) {
   if (!ok) throw StateError(label);

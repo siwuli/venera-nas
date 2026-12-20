@@ -27,8 +27,9 @@ Future<void> main() async {
     await request.drain<void>();
     switch (request.method) {
       case 'PROPFIND':
-        if (request.headers.value('Depth') != '1')
+        if (request.headers.value('Depth') != '1') {
           throw StateError('missing depth');
+        }
         res.statusCode = 207;
         res.add(
           utf8.encode('''<d:multistatus xmlns:d="DAV:">

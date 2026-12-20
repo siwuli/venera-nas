@@ -33,8 +33,9 @@ Future<void> main() async {
   }
   print('PASS capped and overlapping pages');
   final last = await server.listSeries('root', search: 'jm3');
-  if (last.items.single.id != 's3' || last.total != 1)
+  if (last.items.single.id != 's3' || last.total != 1) {
     throw StateError('search failed');
+  }
   print('PASS folder-name search includes the last page');
   server.repeat = true;
   try {

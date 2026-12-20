@@ -71,8 +71,9 @@ Future<void> main() async {
         close: closeLive,
         open: () async {
           openLive();
-          if (title() == 'restored')
+          if (title() == 'restored') {
             throw const FormatException('test reopen failure');
+          }
         },
       );
       throw StateError('did not propagate failure');
