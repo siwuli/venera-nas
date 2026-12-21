@@ -1,4 +1,34 @@
-import struct, zipfile, pathlib, hashlib, os
+import struct, zipfile, pathlib, hashlib, os, re
+
+
+def release_version():
+    spec = pathlib.Path(__file__).resolve().parents[1] / "pubspec.yaml"
+    match = re.search(r"^version:\s*([^\s+]+)\+(\d+)\s*$", spec.read_text("utf8"), re.M)
+    if not match:
+        raise ValueError("Missing Android version in pubspec.yaml")
+    # Match android/app/build.gradle's per-ABI versionCode for arm64-v8a.
+    return match[1], int(match[2]) * 10 + 2
+
+
+def set_version_code(data, start, code_index, code):
+    # The root XML start element follows the string pool and resource map.
+    while start < len(data):
+        kind, header, size = struct.unpack_from("<HHI", data, start)
+        if size < header or size < 8 or start + size > len(data):
+            raise ValueError("Invalid binary XML chunk")
+        if kind == 0x0102:
+            ext = start + header
+            offset, stride, count = struct.unpack_from("<HHH", data, ext + 8)
+            for i in range(count):
+                attr = ext + offset + i * stride
+                if struct.unpack_from("<I", data, attr + 4)[0] == code_index:
+                    if data[attr + 15] != 0x10:
+                        raise ValueError("Unexpected versionCode type")
+                    struct.pack_into("<I", data, attr + 16, code)
+                    return
+            break
+        start += size
+    raise ValueError("Missing Android versionCode")
 
 
 def manifest(m):
@@ -6,12 +36,18 @@ def manifest(m):
         "<HHI5I", m, 8
     )
     assert typ == 1 and flags == 0 and styles == 0 and start == 28 + count * 4
+    version, code = release_version()
+    code_index = None
     offsets = []
     chunk = bytearray()
     for i in range(count):
         pos = 8 + start + struct.unpack_from("<I", m, 36 + 4 * i)[0]
         n = struct.unpack_from("<H", m, pos)[0]
         s = m[pos + 2 : pos + 2 + 2 * n].decode("utf16")
+        if s == "versionCode":
+            code_index = i
+        if s == "1.6.3":
+            s = version
         if s == "venera":
             s = "Venera NAS"
         if not s.endswith(".MainActivity"):
@@ -27,6 +63,7 @@ def manifest(m):
     )
     struct.pack_into("<I", new, 12, start + len(chunk))
     struct.pack_into("<I", new, 4, len(new))
+    set_version_code(new, 8 + start + len(chunk), code_index, code)
     return new
 
 
