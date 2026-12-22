@@ -14,6 +14,12 @@ class LibraryConnection {
   bool chapterStatus = false;
   bool transferStatus = false;
   bool serverDirect = true;
+  int? maxDownloadThreads;
+  Map<String, int> threadOptions(int requested) {
+    final max = maxDownloadThreads;
+    return max == null ? {} : {'threads': requested.clamp(1, max)};
+  }
+
   bool imageTicket = false;
   String get policy => switch (this['policy']) {
     'server' => 'server',
@@ -202,6 +208,10 @@ class LibraryConnection {
       chapterStatus = reply['chapterStatus'] == 1;
       transferStatus = reply['transferStatus'] == 1;
       serverDirect = reply['direct'] != false;
+      final limit = reply['maxDownloadThreads'];
+      maxDownloadThreads = limit is int && limit >= 1 && limit <= 16
+          ? limit
+          : null;
       imageTicket =
           reply['ticketHeaders'] is List &&
           (reply['ticketHeaders'] as List).contains('x-image-ticket');

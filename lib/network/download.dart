@@ -204,7 +204,7 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
   var tasks = <int, _ImageDownloadWrapper>{};
 
   int get _maxConcurrentTasks =>
-      (appdata.settings["downloadThreads"] as num).toInt();
+      downloadThreadCount(appdata.settings["downloadThreads"]);
 
   void _scheduleTasks() {
     if (!_isRunning || _images == null || _chapter >= _images!.length) return;

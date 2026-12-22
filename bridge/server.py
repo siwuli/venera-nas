@@ -3,6 +3,7 @@
 import base64, hashlib, hmac, http.client, ipaddress, json, os, re, shutil, socket, ssl
 import errno
 import threading, time, zipfile, queue, logging, secrets, requests
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, urljoin
@@ -26,6 +27,13 @@ if not re.fullmatch("[0-9a-f]{32}", SERVER_ID):
 MAX = 48 * 1024**2
 lock = threading.RLock()
 jobs = queue.Queue()
+# All chapter workers share one bounded pool. A client's slider is an upper
+# bound for a chapter, never permission to create unbounded worker threads.
+MAX_THREADS = C.get("max_download_threads", 16)
+if type(MAX_THREADS) is not int or not 1 <= MAX_THREADS <= 16:
+    raise ValueError("max_download_threads must be an integer between 1 and 16")
+DEFAULT_THREADS = min(MAX_THREADS, 4)
+page_pool = ThreadPoolExecutor(max_workers=MAX_THREADS, thread_name_prefix="page")
 scans = {}
 snapshots = {}
 snapshot_lock = threading.Lock()
@@ -569,6 +577,8 @@ def report(d, m, phase, **fields):
         pages = list(d.glob("*.page"))
         row = dict(title=m["title"][:160], chapter=m["chapter"][:100], number=m["number"],
                    count=m["count"], saved=len(pages), size=sum(p.stat().st_size for p in pages))
+    if phase != "downloading":
+        fields["inFlight"] = []
     row = dict(row, phase=phase, updated=int(time.time()), **fields)
     with snapshot_lock:
         snapshots[d.name] = row
@@ -611,8 +621,13 @@ def record_failure(d, m, error, page):
         pass
 
 
-def enqueue(d, items):
-    job = {"nonce": secrets.token_hex(8), "items": items}
+def thread_limit(value):
+    require(type(value) is int and 1 <= value <= 16)
+    return min(value, MAX_THREADS)
+
+
+def enqueue(d, items, threads):
+    job = {"nonce": secrets.token_hex(8), "items": items, "threads": threads}
     write(d / "job", json.dumps(job).encode())
     jobs.put((d, job["nonce"]))
 
@@ -653,7 +668,8 @@ def restore_jobs():
             job = read_job(path)
             if job is not None:
                 if path.parent.name in snapshots:
-                    report(path.parent, json.loads((path.parent / "meta").read_bytes()), "queued")
+                    report(path.parent, json.loads((path.parent / "meta").read_bytes()), "queued",
+                           threads=thread_limit(job.get("threads", DEFAULT_THREADS)))
                 jobs.put((path.parent, job["nonce"]))
         except OSError as error:
             logging.warning("Cannot restore job %s: %s", path.parent.name[:10], type(error).__name__)
@@ -669,6 +685,65 @@ def worker():
         process_job(*jobs.get())
 
 
+def download_pages(d, job, meta):
+    path, nonce = d / "job", job["nonce"]
+    remaining = (i for i in range(meta["count"]) if not (d / f"{i:05d}.page").exists())
+    active = set()
+    pending = set()
+    failure = []
+    exhausted = False
+
+    def progress(**fields):
+        report(d, meta, "downloading", page=min(active, default=0),
+               inFlight=sorted(active), **fields)
+
+    def transfer(i):
+        with lock:
+            if failure or not is_current_job(path, nonce):
+                return
+            active.add(i + 1)
+            progress()
+        try:
+            # Network I/O must not block status, pause, or other page requests.
+            data = fetch(job["items"][i])
+            with lock:
+                if not is_current_job(path, nonce):
+                    return
+                save_page(d, i, data)
+                row = snapshots[d.name]
+                active.remove(i + 1)
+                progress(saved=row["saved"] + 1, size=row["size"] + len(data))
+        except Exception as exc:
+            with lock:
+                if not is_current_job(path, nonce):
+                    return
+                active.discard(i + 1)
+                if not failure:
+                    failure.append((i + 1, exc))
+                progress()
+
+    while True:
+        with lock:
+            if not is_current_job(path, nonce):
+                for task in pending:
+                    task.cancel()
+                return None
+            # Stop starting pages after a failure. Save successful peers that
+            # were already in flight before recording the first error.
+            limit = snapshots[d.name].get("threads", DEFAULT_THREADS)
+            while not failure and not exhausted and len(pending) < limit:
+                i = next(remaining, None)
+                if i is None:
+                    exhausted = True
+                    break
+                pending.add(page_pool.submit(transfer, i))
+            if not pending:
+                return failure[0] if failure else (0, None)
+        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+        for task in done:
+            task.result()
+
+
 def process_job(d, nonce):
     p = d / "job"
     page = 0
@@ -679,28 +754,17 @@ def process_job(d, nonce):
             if job is None or job["nonce"] != nonce:
                 return
             m = json.loads((d / "meta").read_bytes())
-        for i, item in enumerate(job["items"]):
-            if (d / f"{i:05d}.page").exists():
-                continue
-            with lock:
-                if not is_current_job(p, nonce):
-                    break
-                page = i + 1
-                report(d, m, "downloading", page=page)
-            data = fetch(item)
-            with lock:
-                if not is_current_job(p, nonce):
-                    break
-                save_page(d, i, data)
-                row = snapshots[d.name]
-                report(d, m, "downloading", saved=row["saved"] + 1, size=row["size"] + len(data))
-        else:
-            with lock:
-                if is_current_job(p, nonce):
-                    page = 0
-                    report(d, m, "packing", page=0)
-                    finish(d, m)
-                    report(d, m, "done", saved=m["count"])
+        result = download_pages(d, job, m)
+        if result is None:
+            return
+        page, error = result
+        if error is not None:
+            raise error
+        with lock:
+            if is_current_job(p, nonce):
+                report(d, m, "packing", page=0)
+                finish(d, m)
+                report(d, m, "done", saved=m["count"])
     except Exception as e:
         try:
             with lock:
@@ -733,6 +797,7 @@ def route(path, b):
             "jmIndex": True,
             "chapterStatus": 1,
             "transferStatus": 1,
+            "maxDownloadThreads": MAX_THREADS,
             "direct": bool(C.get("direct", True)),
             "ticketHeaders": ["x-image-ticket"],
             "roots": {
@@ -888,6 +953,7 @@ def route(path, b):
     if path == "/begin":
         m = json.loads(b)
         require(isinstance(m, dict))
+        threads = thread_limit(m.pop("threads", DEFAULT_THREADS))
         items = m.pop("items", None)
         cover = m.pop("cover", None)
         key, out = book(m)
@@ -926,8 +992,8 @@ def route(path, b):
         if not (d / "job").exists():
             (d / "failure").unlink(missing_ok=True)
             if items:
-                enqueue(d, items)
-            report(d, m, "queued" if items else "relay")
+                enqueue(d, items, threads)
+            report(d, m, "queued" if items else "relay", threads=threads)
         return status(d)
     match = re.fullmatch(
         r"/(status|page|finish|pause|cancel)/([0-9a-f]{64})(?:/(\d{1,5}))?", path
@@ -939,6 +1005,17 @@ def route(path, b):
     if not (d / "meta").is_file():
         return {"state": "gone"}
     if action == "status":
+        request = json.loads(b) if b else {}
+        if isinstance(request, dict) and "threads" in request and (d / "job").exists():
+            limit = thread_limit(request["threads"])
+            row = snapshots.get(key)
+            if row and row.get("threads") != limit:
+                job = read_job(d / "job")
+                if job:
+                    job["threads"] = limit
+                    write(d / "job", json.dumps(job).encode())
+                    with snapshot_lock:
+                        snapshots[key] = dict(row, threads=limit)
         return status(d)
     if action in ("pause", "cancel"):
         (d / "job").unlink(missing_ok=True)

@@ -130,6 +130,7 @@ class _BridgeJobsPageState extends State<BridgeJobsPage>
   Widget _job(Map row, ColorScheme colors) {
     final count = row['count'] as int;
     final saved = row['saved'] as int;
+    final concurrency = pageConcurrency(row);
     final failed = row['phase'] == 'failed';
     final done = row['phase'] == 'done';
     final color = failed
@@ -171,7 +172,12 @@ class _BridgeJobsPageState extends State<BridgeJobsPage>
             ),
             const SizedBox(height: 8),
             if (failed) Text(bridgeError(row), style: TextStyle(color: color)),
-            if (row['phase'] == 'downloading') Text('正在请求第 ${row["page"]} 页'),
+            if (concurrency.isNotEmpty) ...[
+              Text(concurrency),
+              if ((row['inFlight'] as List).isNotEmpty)
+                Text('正在请求第 ${(row["inFlight"] as List).join("、")} 页'),
+            ] else if (row['phase'] == 'downloading' && row['page'] != 0)
+              Text('正在请求第 ${row["page"]} 页'),
             Text('最近进展 $stamp', style: Theme.of(context).textTheme.bodySmall),
           ],
         ),

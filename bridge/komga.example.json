@@ -4,6 +4,7 @@
   "media": "/media",
   "stage": "/state/queue",
   "direct": true,
+  "max_download_threads": 16,
   "komga_url": "http://komga:25600",
   "api_key": "",
   "roots": {

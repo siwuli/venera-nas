@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -133,6 +134,7 @@ class TestBridge(unittest.TestCase):
                 timer.cancel()
 
         self.addCleanup(cancel_scans)
+        self.addCleanup(self.b.page_pool.shutdown)
 
     @property
     def series_dir(self):
@@ -263,7 +265,7 @@ class TestBridge(unittest.TestCase):
 
     def test_live_progress_and_failure(self):
         item = dict(url="https://example.org/secret-link", headers={"X-Image-Ticket":"private-ticket"})
-        first = self.begin(items=[item, item])
+        first = self.begin(items=[item, item], threads=1)
         key = first["key"]
         self.assertEqual(first["phase"], "queued")
         def status():
@@ -297,6 +299,69 @@ class TestBridge(unittest.TestCase):
         row = self.b.route("/status/tasks", b"")["tasks"][0]
         self.assertEqual((row["phase"],row["saved"],row["size"]),("done",2,2*len(self.image)))
         self.assertNotIn("error", row)
+
+    def test_adjust_threads_and_keep_order(self):
+        items = [dict(url=f"https://example.org/{i}", headers={}) for i in range(8)]
+        key = self.begin(items=items, count=8, threads=2)["key"]
+        path = "/status/" + key
+        self.assertEqual(self.b.route(path, b"")["threads"], 2)
+        for bad in (0, -1, True, 5.5, 17, "3"):
+            with self.assertRaises(ValueError):
+                self.b.route(path, json.dumps({"threads":bad}).encode())
+        gate = [threading.Event() for _ in items]
+        entered = [threading.Event() for _ in items]
+        def fetch(item):
+            i = items.index(item)
+            entered[i].set()
+            if not gate[i].wait(5):
+                raise TimeoutError()
+            return self.image + bytes([i])
+        with patch.object(self.b, "fetch", side_effect=fetch):
+            worker = threading.Thread(target=self.b.process_job, args=self.b.jobs.get_nowait())
+            worker.start()
+            try:
+                self.assertTrue(entered[1].wait(3))
+                self.assertTrue(entered[0].wait(3))
+                self.assertFalse(entered[2].is_set())
+                self.b.route(path, b'{"threads":4}')
+                gate[1].set()
+                for i in (2, 3, 4):
+                    self.assertTrue(entered[i].wait(3))
+                self.assertEqual(self.b.route(path,b"")["inFlight"], [1,3,4,5])
+                self.b.route(path, b'{"threads":1}')
+                self.assertEqual(json.loads((self.b.STAGE/key/"job").read_bytes())["threads"],1)
+                for i in (2, 3, 4):
+                    gate[i].set()
+                import time
+                for _ in range(200):
+                    if self.b.route(path,b"")["saved"]==4:
+                        break
+                    time.sleep(.01)
+                self.assertFalse(entered[5].is_set())
+            finally:
+                for event in gate:
+                    event.set()
+                worker.join(8)
+        self.assertFalse(worker.is_alive())
+        with zipfile.ZipFile(next(self.root.rglob("*.cbz"))) as z:
+            for i in range(8):
+                self.assertEqual(z.read(f"{i+1:05d}.png"),self.image+bytes([i]))
+
+    def test_concurrent_failure_keeps_successful_peers(self):
+        items = [dict(url=f"https://example.org/{i}", headers={}) for i in range(4)]
+        key = self.begin(items=items, count=4, threads=4)["key"]
+        barrier = threading.Barrier(4, timeout=4)
+        def fetch(item):
+            barrier.wait()
+            if item==items[2]:
+                raise self.b.TransferError("http_429")
+            return self.image
+        with patch.object(self.b, "fetch", side_effect=fetch):
+            self.b.process_job(*self.b.jobs.get_nowait())
+        row = self.b.route("/status/"+key, b"")
+        self.assertEqual(row["received"], [0,1,3])
+        self.assertEqual((row["phase"],row["page"],row["error"]),("failed",3,"http_429"))
+        self.assertEqual(row["inFlight"], [])
 
     def test_direct_disabled_and_stale_worker(self):
         item = dict(url="https://example.org",headers={})

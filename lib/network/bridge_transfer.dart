@@ -95,3 +95,45 @@ String bridgePhase(Map row) => switch (row['phase']) {
   'relay' => '手机中转待完成',
   _ => '服务器下载',
 };
+
+int downloadThreadCount(Object? raw) =>
+    raw is num && raw.isFinite ? raw.toInt().clamp(1, 16) : 5;
+
+String pageConcurrency(Map row) {
+  final active = row['inFlight'];
+  if (active is! List ||
+      row['threads'] is! int ||
+      row['phase'] != 'downloading') {
+    return '';
+  }
+  return '并发 ${active.length}/${row["threads"]}';
+}
+
+/// Grow or shrink the relay window after each completion. Drain started
+/// uploads before reporting a failure, without scheduling any new ones.
+Future<void> relayPages(
+  int count,
+  int Function() limit,
+  Future<void> Function(int) send,
+) async {
+  final pending = <Future<void>>{};
+  int next = 0;
+  Object? failure;
+  while (next < count || pending.isNotEmpty) {
+    while (failure == null &&
+        next < count &&
+        pending.length < limit().clamp(1, 16)) {
+      final index = next++;
+      late Future<void> task;
+      task = Future.sync(() => send(index))
+          .catchError((Object error) {
+            failure ??= error;
+          })
+          .whenComplete(() => pending.remove(task));
+      pending.add(task);
+    }
+    if (pending.isEmpty) break;
+    await Future.any(pending);
+  }
+  if (failure != null) throw failure!;
+}

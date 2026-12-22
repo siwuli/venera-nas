@@ -104,6 +104,7 @@ class ChapterPreflight {
     required void Function() check,
     required void Function(String key) waiting,
     void Function(Map status)? observing,
+    int Function()? threads,
     required void Function(String key) skipped,
     required Future<T> Function() load,
   }) async {
@@ -189,7 +190,11 @@ class ChapterPreflight {
         // status before querying the archive. A failure must not buy tickets.
         if (observing != null && server.transferStatus) {
           while (true) {
-            final row = await server.json('POST', '/status/${status.key}', {});
+            final row = await server.json(
+              'POST',
+              '/status/${status.key}',
+              threads == null ? {} : server.threadOptions(threads()),
+            );
             check();
             if (row is! Map) throw '无法读取服务器进度';
             if (row['state'] == 'gone') break;

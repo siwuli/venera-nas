@@ -225,6 +225,8 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     return (items: items, reason: null);
   }
 
+  int get _threads => downloadThreadCount(appdata.settings['downloadThreads']);
+
   Future<void> relay(
     int run,
     Map state,
@@ -236,45 +238,40 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     serverRunning = false;
     final received = (state['received'] as List).toSet();
     final key = state['key'];
-    int next = 0;
-    Future<void> send() async {
-      while (next < pages.length) {
+    Future<void> send(int i) async {
+      check(run);
+      if (received.contains(i)) return;
+      for (var attempt = 0; ; attempt++) {
         check(run);
-        final i = next++;
-        if (received.contains(i)) continue;
-        for (var attempt = 0; ; attempt++) {
+        try {
+          final image = await ImageDownloader.forServer(
+            pages[i],
+            source.key,
+            id,
+            ep,
+          ).firstWhere((p) => p.imageBytes != null);
           check(run);
-          try {
-            final image = await ImageDownloader.forServer(
-              pages[i],
-              source.key,
-              id,
-              ep,
-            ).firstWhere((p) => p.imageBytes != null);
-            check(run);
-            final data = image.imageBytes!;
-            final result = await Nas.call('/page/$key/$i', data);
-            check(run);
-            if (result['state'] != 'saved') throw '临时任务已过期，请重新开始';
-            onData(data.length);
-            received.add(i);
-            receivedPages(received.length);
-            update('手机中转 · $label · ${received.length}/${pages.length} 页');
-            break;
-          } catch (e) {
-            check(run);
-            if (attempt >= 2) {
-              next = pages.length;
-              throw '第 ${i + 1} 页传输失败，请重试';
-            }
-            await Future.delayed(Duration(seconds: attempt + 1));
+          final data = image.imageBytes!;
+          final result = await Nas.call('/page/$key/$i', data);
+          check(run);
+          if (result['state'] != 'saved') throw '临时任务已过期，请重新开始';
+          onData(data.length);
+          received.add(i);
+          receivedPages(received.length);
+          update('手机中转 · $label · ${received.length}/${pages.length} 页');
+          break;
+        } catch (e) {
+          check(run);
+          if (attempt >= 2) {
+            throw '第 ${i + 1} 页传输失败，请重试';
           }
+          await Future.delayed(Duration(seconds: attempt + 1));
         }
       }
     }
 
     update('手机中转 · $label · 请保持应用运行');
-    await Future.wait([send(), send()]);
+    await relayPages(pages.length, () => _threads, send);
     check(run);
     if ((await Nas.call('/finish/$key'))['state'] != 'done') throw '入库未完成，请重试';
   }
@@ -382,7 +379,14 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         }
         serverRunning = true;
         progress = (done + saved / total) / wanted.length;
-        update('${bridgePhase(state)} · $label · $saved/$total 页');
+        final concurrency = pageConcurrency(state);
+        update(
+          [
+            '${bridgePhase(state)} · $label',
+            '$saved/$total 页',
+            if (concurrency.isNotEmpty) concurrency,
+          ].join(' · '),
+        );
       }
 
       final result = await preflight.loadIfMissing(
@@ -394,6 +398,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           serverRunning = true;
           update('等待已有服务器任务 · $label');
         },
+        threads: () => _threads,
         observing: (row) {
           if (row['phase'] == 'failed') throw '$label · ${bridgeError(row)}';
           if (row['count'] is int) showServer(row, row['count']);
@@ -500,7 +505,11 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           : await direct(pages, ep, run);
       check(run);
       if (attempt.reason != null) requireRelay(attempt.reason!, label);
-      final body = <String, dynamic>{...meta, 'items': attempt.items};
+      final body = <String, dynamic>{
+        ...meta,
+        'items': attempt.items,
+        ...server.threadOptions(_threads),
+      };
       final artwork = coverData;
       if (!coverSent && artwork != null) body['cover'] = base64Encode(artwork);
       var state = await Nas.call('/begin', body);
@@ -524,7 +533,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         showServer(state, pages.length);
         await Future<void>.delayed(const Duration(seconds: 1));
         check(run);
-        state = await Nas.call('/status/$key');
+        state = await Nas.call('/status/$key', server.threadOptions(_threads));
         check(run);
         if (state['state'] == 'gone') {
           // A finished Bridge job loses its staging directory. Confirm the

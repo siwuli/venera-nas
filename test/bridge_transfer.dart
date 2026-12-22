@@ -6,8 +6,52 @@ void check(bool ok, String label) {
   print('PASS $label');
 }
 
-void main() {
+Future<void> main() async {
   final c = LibraryConnection({'url': 'https://bridge.invalid'});
+  check(c.threadOptions(5).isEmpty, 'legacy servers receive no new fields');
+  c.maxDownloadThreads = 8;
+  check(
+    c.threadOptions(13)['threads'] == 8 && c.threadOptions(3)['threads'] == 3,
+    'respect server cap and app slider',
+  );
+  check(
+    downloadThreadCount(3.0) == 3 &&
+        downloadThreadCount(19) == 16 &&
+        downloadThreadCount(null) == 5,
+    'slider bounds',
+  );
+  check(
+    pageConcurrency({
+          'phase': 'downloading',
+          'threads': 4,
+          'inFlight': [2, 3],
+        }) ==
+        '并发 2/4',
+    'concurrency label',
+  );
+  final sent = <int>{};
+  int peak = 0, active = 0, limit = 2;
+  await relayPages(15, () => limit, (i) async {
+    if (!sent.add(i)) throw StateError('duplicate page');
+    active++;
+    if (active > peak) peak = active;
+    await Future<void>.delayed(const Duration(milliseconds: 3));
+    if (i == 0) limit = 4;
+    active--;
+  });
+  check(active == 0 && peak == 4 && sent.length == 15, 'bounded dynamic relay');
+  sent.clear();
+  var stopped = false;
+  try {
+    await relayPages(12, () => 2, (i) async {
+      sent.add(i);
+      if (i == 0) throw 'error';
+      await Future<void>.delayed(const Duration(milliseconds: 4));
+    });
+  } on String {
+    stopped = true;
+  }
+  check(stopped && sent.length == 2, 'relay drains pending pages on failure');
   const img = 'https://images.invalid/page?sig=demo';
   final cfg = {
     'url': img,
