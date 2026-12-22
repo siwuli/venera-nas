@@ -33,6 +33,8 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
   String message = '等待下载';
   int epoch = 0;
   final active = <String>{};
+  final completedEpisodes = <String>{};
+  String? storageScope;
   Future<void>? stopping;
   bool cancelled = false;
   @override
@@ -46,17 +48,24 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     'dest': dest.toJson(),
     'selected': selected,
     'active': active.toList(),
+    'completed': completedEpisodes.toList(),
+    'storage': storageScope,
   };
   static NasTask? restore(Map j) {
     final source = ComicSource.find(j['source']);
     if (source == null) return null;
     return NasTask(
-      source,
-      j['id'],
-      j['title'],
-      NasPath.fromJson(j['dest']),
-      selected: (j['selected'] as List?)?.cast<String>(),
-    )..active.addAll((j['active'] as List).cast<String>());
+        source,
+        j['id'],
+        j['title'],
+        NasPath.fromJson(j['dest']),
+        selected: (j['selected'] as List?)?.cast<String>(),
+      )
+      ..active.addAll((j['active'] as List? ?? []).whereType<String>())
+      ..completedEpisodes.addAll(
+        (j['completed'] as List? ?? []).whereType<String>(),
+      )
+      ..storageScope = j['storage'] as String?;
   }
 
   void check(int run) {
@@ -74,7 +83,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         await Nas.call('/$action/$key');
       } catch (_) {
         App.rootNavigatorKey.currentContext?.showMessage(
-          message: '服务器 未响应，已提交的章节可能继续下载',
+          message: '服务器未响应，已提交的章节可能继续下载',
         );
         break;
       }
@@ -109,7 +118,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     isPaused = false;
     isError = false;
     runRecorder();
-    update('正在连接 服务器');
+    update('正在连接漫画库');
     try {
       await stopping;
       check(run);
@@ -120,7 +129,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       LocalManager().completeTask(this);
       Nas.record(title, dest, source.key, id);
       App.rootNavigatorKey.currentContext?.showMessage(
-        message: '已保存到 服务器 · ${dest.display}',
+        message: '已保存到漫画库 · ${dest.display}',
       );
     } catch (e) {
       if (run != epoch) return;
@@ -227,11 +236,15 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
 
   Future<void> download(int run) async {
     final server = Nas.current;
-    if (server == null) throw '请先配置下载服务器';
+    if (server == null || !server.canUpload) throw '请先连接可写入的漫画库';
     if (!(await server.libraries()).containsKey(dest.root)) {
       throw '目标库不可用，请重新选择';
     }
     check(run);
+    if (storageScope != null && storageScope != server.cacheScope) {
+      throw '下载目标已更换，请切回原服务器或重新创建任务';
+    }
+    storageScope = server.cacheScope;
     comic ??= (await source.loadComicInfo!(id)).data;
     final info = comic!;
     final all = info.chapters?.allChapters ?? {'': info.title};
@@ -276,22 +289,62 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       return null;
     }
 
-    void completed(String key) {
+    void completed(String key, String ep) {
+      completedEpisodes.add(ep);
       active.remove(key);
       progress = ++done / wanted.length;
       notifyListeners();
     }
 
-    for (final (index, ep) in ids.indexed) {
-      if (!wanted.contains(ep)) continue;
+    Future<void> checkpoint(String key, String ep) async {
+      completed(key, ep);
+      await LocalManager().saveCurrentDownloadingTasks();
       check(run);
-      final label = '${done + pending.length + 1}/${wanted.length} 章';
-      update('解析图源 · $label');
-      final result = await source.loadComicPages!(
-        id,
-        info.chapters == null ? null : ep,
+    }
+
+    final dir = [
+      dest.prefix,
+      dest.relative,
+    ].where((s) => s.isNotEmpty).join('/');
+    final preflight = ChapterPreflight(
+      server: server,
+      completed: completedEpisodes,
+      active: active,
+      root: dest.root,
+      path: dest.relative,
+      source: source.key,
+      id: id,
+      davDirectory: dir,
+      chapters: [
+        for (final (index, ep) in ids.indexed)
+          if (wanted.contains(ep)) (ep: ep, number: index + 1),
+      ],
+    );
+    update('核对服务器已有章节');
+    for (final (position, chapter) in preflight.chapters.indexed) {
+      final ep = chapter.ep;
+      final index = chapter.number - 1;
+      final label = '${position + 1}/${wanted.length} 章';
+      final result = await preflight.loadIfMissing(
+        position,
+        all[ep]!,
+        check: () => check(run),
+        waiting: (key) {
+          if (active.add(key)) LocalManager().saveCurrentDownloadingTasks();
+          update('等待已有服务器任务 · $label');
+        },
+        skipped: (key) {
+          message = '已入库 · $label';
+          completed(key, ep);
+        },
+        load: () {
+          update('解析图源 · $label');
+          check(run);
+          return source.loadComicPages!(id, info.chapters == null ? null : ep);
+        },
       );
       check(run);
+      if (result == null) continue;
       if (result.error || result.data.isEmpty) {
         throw '图源未返回图片 · $label，请检查登录或重试';
       }
@@ -318,17 +371,8 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
             .toString(),
       };
       if (!server.bridge) {
-        final tag = sha256
-            .convert(utf8.encode(jsonEncode([source.key, id, ep])))
-            .toString()
-            .substring(0, 16);
-        final file = source.key == 'jm'
-            ? '${(index + 1).toString().padLeft(2, "0")}.cbz'
-            : '${(index + 1).toString().padLeft(5, "0")} ${Nas.folder(all[ep]!)} [$tag].cbz';
-        final dir = [
-          dest.prefix,
-          dest.relative,
-        ].where((s) => s.isNotEmpty).join('/');
+        final tag = preflight.tag(ep);
+        final file = preflight.filename(ep, chapter.number, all[ep]!);
         Stream<(String, List<int>)> images() async* {
           for (final (i, page) in pages.indexed) {
             check(run);
@@ -383,7 +427,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
             check(run);
           }
         }
-        completed(tag);
+        await checkpoint(tag, ep);
         continue;
       }
       final items = await direct(pages, ep, run);
@@ -401,7 +445,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       }
       if (state['state'] != 'done') coverSent = true;
       if (state['state'] == 'done') {
-        completed(key);
+        await checkpoint(key, ep);
         continue;
       }
       active.add(key);
@@ -411,10 +455,10 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         pending[key] = (meta: meta, pages: pages, label: label);
       } else {
         await relay(run, state, pages, ep, label);
-        completed(key);
+        await checkpoint(key, ep);
       }
     }
-    if (!server.bridge) {
+    if (!server.bridge && !server.davOnly) {
       try {
         await server.scan(dest.root);
       } catch (_) {
@@ -442,7 +486,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         await relay(run, state, job.pages, job.meta['ep'], job.label);
       }
       pending.remove(key);
-      completed(key);
+      await checkpoint(key, job.meta['ep']);
     }
   }
 }

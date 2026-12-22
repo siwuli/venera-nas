@@ -154,6 +154,58 @@ class TestBridge(unittest.TestCase):
             self.b.route(f"/page/{key}/{i}", data)
         self.b.route(f"/finish/{key}", b"")
 
+    def probe(self, **changes):
+        data = {k: self.m[k] for k in ("root", "path", "source", "id")}
+        data["chapters"] = [dict(ep=self.m["ep"], number=self.m["number"])]
+        return self.b.route("/status/chapters", json.dumps(data | changes).encode())["chapters"]
+
+    def test_preflight_is_read_only_and_matches_begin(self):
+        self.assertEqual(self.b.route("/libraries", b"")["chapterStatus"], 1)
+        before = set(self.b.STAGE.iterdir())
+        row = self.probe()[0]
+        self.assertEqual(row["state"], "missing")
+        self.assertEqual(before, set(self.b.STAGE.iterdir()))
+        self.assertFalse(self.series_dir.exists())
+        key = self.begin()["key"]
+        self.assertEqual(row["key"], key)
+        self.b.route(f"/page/{key}/0", self.image)
+        self.assertEqual(self.probe()[0]["state"], "missing")
+        self.assertEqual(self.b.status(self.b.STAGE / key)["received"], [0])
+        self.b.route(f"/page/{key}/1", self.image)
+        self.assertEqual(self.probe()[0]["state"], "ready")
+        self.b.route(f"/finish/{key}", b"")
+        self.assertEqual(self.probe()[0]["state"], "done")
+        self.assertEqual(self.probe(id="other")[0]["state"], "missing")
+        self.assertEqual(self.probe(path="other")[0]["state"], "missing")
+        self.assertEqual(self.probe(source="other")[0]["state"], "missing")
+        # Titles and chapter order can change while the task is paused.
+        cbz = next(self.series_dir.glob("*.cbz"))
+        cbz.rename(self.series_dir / ("renamed" + self.b.chapter_suffix(key)))
+        rows = self.probe(chapters=[dict(ep="2", number=1), dict(ep="1", number=8)])
+        self.assertEqual([r["state"] for r in rows], ["missing", "done"])
+        self.assertEqual(self.begin(number=8)["state"], "done")
+
+    def test_preflight_jm_and_invalid_targets(self):
+        self.series_dir.mkdir(parents=True)
+        (self.series_dir / "05.cbz").write_bytes(b"existing")
+        batch = [dict(ep="abc", number=5), dict(ep="def", number=1)]
+        self.assertEqual([r["state"] for r in self.probe(source="jm", chapters=batch)],
+                         ["done", "missing"])
+        for change in (dict(path="../wrong"), dict(root="unknown"),
+                       dict(chapters=[]), dict(chapters=batch*65),
+                       dict(chapters=[dict(ep="", number=False)])):
+            with self.assertRaises(ValueError):
+                self.probe(**change)
+        (self.series_dir / "01.cbz").mkdir()
+        with self.assertRaises(ValueError):
+            self.probe(source="jm")
+
+    def test_preflight_waits_for_direct_job(self):
+        key = self.begin(items=[{"url":"https://example.invalid/", "headers":{}}]*2)["key"]
+        self.assertEqual(self.probe()[0], dict(state="queued", ep="1", key=key))
+        self.b.route(f"/pause/{key}", b"")
+        self.assertEqual(self.probe()[0]["state"], "missing")
+
     def test_traversal(self):
         for path in ["../other", "/tmp", "foo//bar", "x\\y", ".hidden"]:
             with self.assertRaises(ValueError):

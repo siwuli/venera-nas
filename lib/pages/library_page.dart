@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'local_comics_page.dart';
+import 'webdav_library.dart';
 
 import 'package:flutter/material.dart';
 import 'package:venera/foundation/app.dart';
@@ -19,6 +21,84 @@ class LibraryPage extends StatefulWidget {
 }
 
 class _LibraryPageState extends State<LibraryPage> {
+  bool? _localTab;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: Nas.changed,
+    builder: (context, value, child) {
+      final server = Nas.current;
+      final local = server == null || (_localTab ?? false);
+      return Scaffold(
+        appBar: widget.embedded ? null : AppBar(title: const Text('漫画库')),
+        body: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+              child: Row(
+                children: [
+                  if (server == null) ...[
+                    const Expanded(
+                      child: Text(
+                        '本机书库',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: Nas.configure,
+                      icon: const Icon(Icons.add_link),
+                      label: const Text('连接漫画库'),
+                    ),
+                  ] else ...[
+                    Expanded(
+                      child: SegmentedButton<bool>(
+                        showSelectedIcon: false,
+                        segments: [
+                          const ButtonSegment(value: true, label: Text('手机本地')),
+                          ButtonSegment(
+                            value: false,
+                            label: Text(
+                              server.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                        selected: {local},
+                        onSelectionChanged: (s) =>
+                            setState(() => _localTab = s.first),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '连接设置',
+                      onPressed: Nas.configure,
+                      icon: const Icon(Icons.tune),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            Expanded(
+              child: local
+                  ? const LocalComicsPage(embedded: true)
+                  : server.davOnly
+                  ? WebDavLibrary(key: ObjectKey(server), server: server)
+                  : _RemoteLibrary(key: ObjectKey(server)),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+}
+
+class _RemoteLibrary extends StatefulWidget {
+  const _RemoteLibrary({super.key});
+  @override
+  State<_RemoteLibrary> createState() => _RemoteLibraryState();
+}
+
+class _RemoteLibraryState extends State<_RemoteLibrary> {
   static const _pageSize = 30;
 
   final _search = TextEditingController();
@@ -38,35 +118,12 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   void initState() {
     super.initState();
-    _connected = Nas.current;
-    Nas.changed.addListener(_connectionChanged);
     _scroll.addListener(_onScroll);
     _init();
   }
 
-  Object? _connected;
-  void _connectionChanged() {
-    if (_connected == Nas.current || !mounted) return;
-    _connected = Nas.current;
-    _debounce?.cancel();
-    ++_generation;
-    _search.clear();
-    setState(() {
-      _initializing = true;
-      _loading = false;
-      _loadingMore = false;
-      _error = null;
-      _roots = {};
-      _root = null;
-      _items.clear();
-      _total = 0;
-    });
-    unawaited(_init());
-  }
-
   @override
   void dispose() {
-    Nas.changed.removeListener(_connectionChanged);
     _debounce?.cancel();
     _search.dispose();
     _scroll.dispose();
@@ -83,7 +140,7 @@ class _LibraryPageState extends State<LibraryPage> {
     if (server == null) {
       setState(() {
         _initializing = false;
-        _error = '请先配置下载服务器';
+        _error = '请先连接漫画库';
       });
       return;
     }
@@ -224,30 +281,9 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: widget.embedded
-          ? null
-          : AppBar(
-              title: const Text('漫画库'),
-              actions: [
-                IconButton(
-                  tooltip: '刷新',
-                  onPressed: _root == null || _loading ? null : _reload,
-                  icon: const Icon(Icons.refresh),
-                ),
-                IconButton(
-                  tooltip: '服务器设置',
-                  onPressed: _openSettings,
-                  icon: const Icon(Icons.tune),
-                ),
-              ],
-            ),
-      body: _initializing
-          ? const Center(child: CircularProgressIndicator())
-          : _buildBody(context),
-    );
-  }
+  Widget build(BuildContext context) => _initializing
+      ? const Center(child: CircularProgressIndicator())
+      : _buildBody(context);
 
   Widget _buildBody(BuildContext context) {
     final colors = context.colorScheme;
@@ -255,10 +291,10 @@ class _LibraryPageState extends State<LibraryPage> {
       return _MessageView(
         icon: Icons.cloud_off_outlined,
         title: _error!,
-        subtitle: '检查下载服务器地址、令牌和网络连接',
+        subtitle: '请检查漫画库地址、账户权限和网络连接',
         action: FilledButton(
           onPressed: _root == null ? _openSettings : _reload,
-          child: Text(_root == null ? '打开服务器设置' : '重试'),
+          child: Text(_root == null ? '打开连接设置' : '重试'),
         ),
       );
     }
@@ -275,7 +311,7 @@ class _LibraryPageState extends State<LibraryPage> {
                   textInputAction: TextInputAction.search,
                   decoration: InputDecoration(
                     isDense: true,
-                    hintText: '搜索标题或 JM 编号',
+                    hintText: '搜索书名或编号',
                     prefixIcon: const Icon(Icons.search, size: 20),
                     suffixIcon: _search.text.isEmpty
                         ? null
@@ -290,18 +326,11 @@ class _LibraryPageState extends State<LibraryPage> {
                   ),
                 ),
               ),
-              if (widget.embedded) ...[
-                IconButton(
-                  tooltip: '刷新',
-                  icon: const Icon(Icons.refresh),
-                  onPressed: _loading ? null : _reload,
-                ),
-                IconButton(
-                  tooltip: '服务器设置',
-                  icon: const Icon(Icons.tune),
-                  onPressed: _openSettings,
-                ),
-              ],
+              IconButton(
+                tooltip: '刷新',
+                icon: const Icon(Icons.refresh),
+                onPressed: _loading ? null : _reload,
+              ),
             ],
           ),
         ),
@@ -338,7 +367,7 @@ class _LibraryPageState extends State<LibraryPage> {
       return _MessageView(
         icon: Icons.menu_book_outlined,
         title: keyword.isEmpty ? '这个漫画库还没有漫画' : '没有找到匹配的漫画',
-        subtitle: keyword.isEmpty ? '在 Venera 里下载到服务器后，刷新就能看到' : null,
+        subtitle: keyword.isEmpty ? '添加书籍并在 Komga 中扫描后刷新' : null,
       );
     }
     final width = context.width;
@@ -499,7 +528,7 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     if (server == null) {
       setState(() {
         _loading = false;
-        _error = '请先配置下载服务器';
+        _error = '请先连接漫画库';
       });
       return;
     }

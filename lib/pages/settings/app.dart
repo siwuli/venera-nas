@@ -16,8 +16,10 @@ class _AppSettingsState extends State<AppSettings> {
         _SettingPartTitle(title: "Data".tl, icon: Icons.storage),
         ListTile(
           leading: const Icon(Icons.dns_outlined),
-          title: const Text('下载服务器'),
-          subtitle: Text(Nas.current == null ? '添加接收服务或 Komga' : Nas.name),
+          title: const Text('连接漫画库'),
+          subtitle: Text(
+            Nas.current == null ? '可选 · Komga / WebDAV' : Nas.name,
+          ),
           trailing: const Icon(Icons.chevron_right),
           onTap: () async {
             await Nas.configure();
@@ -27,15 +29,21 @@ class _AppSettingsState extends State<AppSettings> {
         ListTile(
           leading: const Icon(Icons.folder_outlined),
           title: const Text('默认下载位置'),
-          subtitle: Text(Nas.saved.isEmpty ? '首次下载时选择' : Nas.saved),
+          subtitle: Text(
+            Nas.local
+                ? '手机本地'
+                : Nas.saved.isEmpty
+                ? Nas.name
+                : Nas.saved,
+          ),
           trailing: const Icon(Icons.chevron_right),
           onTap: () async {
-            await Nas.choose(context, settings: true);
+            await Nas.chooseDefault(context);
             if (mounted) setState(() {});
           },
         ).toSliver(),
         ListTile(
-          title: const Text("手机本地目录（仅用于导入和阅读）"),
+          title: const Text("手机本地目录"),
           subtitle: Text(LocalManager().path, softWrap: false),
           trailing: IconButton(
             icon: const Icon(Icons.copy),
@@ -571,12 +579,15 @@ class _WebdavSettingState extends State<_WebdavSetting> {
                   }
                   final oldConfig = appdata.settings['webdav'];
                   final oldFields = appdata.settings['disableSyncFields'];
-                  final empty = url.trim().isEmpty &&
+                  final empty =
+                      url.trim().isEmpty &&
                       user.trim().isEmpty &&
                       pass.trim().isEmpty;
                   final enable = !empty && autoSync;
                   appdata.settings['webdav'] = empty ? [] : [url, user, pass];
-                  if (!empty) appdata.settings['disableSyncFields'] = disableSync;
+                  if (!empty) {
+                    appdata.settings['disableSyncFields'] = disableSync;
+                  }
                   if (enable) {
                     setState(() => isTesting = true);
                     try {

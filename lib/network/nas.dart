@@ -14,6 +14,13 @@ part 'nas_config.dart';
 
 class Nas {
   static LibraryConnection? current;
+  static bool get local =>
+      current?.canUpload != true || appdata.implicitData['nasLocal'] == true;
+  static String get downloadLabel => local
+      ? '下载到手机'
+      : current!.davOnly
+      ? '保存到 WebDAV'
+      : '下载到服务器';
   static String get name => current?.name ?? '下载服务器';
   static final changed = ValueNotifier<int>(0);
   static File get _file => File('${App.dataPath}/library-server.json');
@@ -62,6 +69,16 @@ class Nas {
       await migration.delete();
       await legacy.delete();
     }
+  }
+
+  static Future<void> disconnect() async {
+    if (LocalManager().downloadingTasks.isNotEmpty) throw '请先完成或取消下载任务';
+    if (_file.existsSync()) _file.deleteSync();
+    current?.close();
+    current = null;
+    appdata.implicitData.removeWhere((k, v) => k.startsWith('nas'));
+    appdata.writeImplicitData();
+    changed.value++;
   }
 
   static Future<void> save(LibraryConnection server) async {
@@ -146,6 +163,49 @@ class Nas {
     appdata.implicitData['nasLabel'],
     appdata.implicitData['nasSub'],
   ].whereType<String>().where((s) => s.isNotEmpty).join('/');
+  static Future<void> chooseDefault(BuildContext context) async {
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('默认下载位置'),
+        children: [
+          ListTile(
+            leading: const Icon(Icons.smartphone),
+            title: const Text('手机本地'),
+            subtitle: const Text('离线阅读，无需服务器'),
+            trailing: local ? const Icon(Icons.check) : null,
+            onTap: () => Navigator.pop(ctx, 'local'),
+          ),
+          if (current?.canUpload == true)
+            ListTile(
+              leading: const Icon(Icons.cloud_upload_outlined),
+              title: Text(name),
+              subtitle: Text(saved.isEmpty ? '选择下载目录' : saved),
+              trailing: local ? null : const Icon(Icons.check),
+              onTap: () => Navigator.pop(ctx, 'remote'),
+            ),
+          ListTile(
+            leading: const Icon(Icons.settings_outlined),
+            title: Text(current == null ? '连接漫画库' : '连接设置'),
+            subtitle: const Text('Komga、WebDAV 或接收服务'),
+            onTap: () => Navigator.pop(ctx, 'setup'),
+          ),
+        ],
+      ),
+    );
+    if (action == null || !context.mounted) return;
+    if (action == 'setup') {
+      await configure();
+      return;
+    }
+    if (action == 'remote' && await choose(context, settings: true) == null) {
+      return;
+    }
+    appdata.implicitData['nasLocal'] = action == 'local';
+    appdata.writeImplicitData();
+    changed.value++;
+  }
+
   static Future<NasPath?> choose(
     BuildContext context, {
     String? title,
@@ -222,6 +282,8 @@ class _Picker extends StatefulWidget {
 class _PickerState extends State<_Picker> {
   late String? root = widget.roots.containsKey(appdata.implicitData['nasRoot'])
       ? appdata.implicitData['nasRoot']
+      : widget.roots.keys.length == 1
+      ? widget.roots.keys.first
       : null;
   late String prefix = appdata.implicitData['nasDav_$root'] ?? '';
   late String sub = appdata.implicitData['nasSub'] ?? '';
@@ -270,21 +332,22 @@ class _PickerState extends State<_Picker> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            DropdownButtonFormField<String>(
-              initialValue: root,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Komga 漫画库'),
-              hint: const Text('请选择漫画库'),
-              items: [
-                for (final e in widget.roots.entries)
-                  DropdownMenuItem(value: e.key, child: Text(e.value)),
-              ],
-              onChanged: (v) => setState(() {
-                root = v;
-                prefix = appdata.implicitData['nasDav_$root'] ?? '';
-              }),
-            ),
-            if (Nas.current?.bridge == false)
+            if (Nas.current?.davOnly != true)
+              DropdownButtonFormField<String>(
+                initialValue: root,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Komga 漫画库'),
+                hint: const Text('请选择漫画库'),
+                items: [
+                  for (final e in widget.roots.entries)
+                    DropdownMenuItem(value: e.key, child: Text(e.value)),
+                ],
+                onChanged: (v) => setState(() {
+                  root = v;
+                  prefix = appdata.implicitData['nasDav_$root'] ?? '';
+                }),
+              ),
+            if (Nas.current?.bridge == false && Nas.current?.davOnly != true)
               TextFormField(
                 key: ValueKey(root),
                 initialValue: prefix,

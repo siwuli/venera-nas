@@ -73,20 +73,24 @@ def fingerprint(s):
     return hashlib.sha256(json.dumps(s, ensure_ascii=False).encode()).hexdigest()
 
 
+def chapter_key(m):
+    require(type(m["number"]) is int and 0 < m["number"] <= 99999999)
+    require(all(isinstance(m[k], str) and len(m[k]) <= 4096 for k in ("source", "id", "ep")))
+    return fingerprint([m[k] for k in ("root", "path", "source", "id", "ep")])
+
+
+def chapter_suffix(key):
+    return " [" + key[:16] + "].cbz"
+
+
 def book(m):
     require(type(m["count"]) is int and 0 < m["count"] <= 5000)
-    require(type(m["number"]) is int and 0 < m["number"] <= 99999999)
-    require(
-        all(
-            isinstance(m[k], str) and len(m[k]) <= 4096
-            for k in ["source", "id", "ep", "title", "chapter"]
-        )
-    )
-    key = fingerprint([m[k] for k in ("root", "path", "source", "id", "ep")])
+    require(all(isinstance(m[k], str) and len(m[k]) <= 4096 for k in ("title", "chapter")))
+    key = chapter_key(m)
     d = target(m)
     if m["source"] == "jm":
         return key, d / f"{m['number']:02d}.cbz"
-    suffix = " [" + key[:16] + "].cbz"
+    suffix = chapter_suffix(key)
     existing = next(
         (
             p
@@ -96,6 +100,50 @@ def book(m):
         None,
     )
     return key, existing or d / (f"{m['number']:05d} " + safe(m["chapter"]) + suffix)
+
+
+def chapter_status(m):
+    """Read-only check under the transfer lock, independent of Komga scans."""
+    require(isinstance(m, dict))
+    chapters = m["chapters"]
+    require(isinstance(chapters, list) and 0 < len(chapters) <= 128)
+    folder = target(m)
+    # One directory scan per batch. Do not interpret I/O errors as an empty
+    # directory: requesting the page list can itself consume a reader's quota.
+    suffixes = {}
+    if m["source"] != "jm":
+        try:
+            for path in folder.iterdir():
+                suffix = re.search(r" \[[0-9a-f]{16}\]\.cbz$", path.name)
+                if suffix:
+                    suffixes[suffix.group()] = path
+        except FileNotFoundError:
+            pass
+    results = []
+    for row in chapters:
+        require(isinstance(row, dict))
+        data = dict(m, ep=row["ep"], number=row["number"])
+        key = chapter_key(data)
+        if m["source"] == "jm":
+            out = folder / f"{row['number']:02d}.cbz"
+        else:
+            out = suffixes.get(chapter_suffix(key))
+        stage = STAGE / key
+        state = "missing"
+        if out is not None and (out.exists() or out.is_symlink()):
+            require(not out.is_symlink() and out.is_file() and out.stat().st_size > 0)
+            state = "done"
+        elif (stage / "meta").is_file():
+            meta = json.loads((stage / "meta").read_bytes())
+            require(chapter_key(meta) == key)
+            count = meta["count"]
+            require(type(count) is int and 0 < count <= 5000)
+            if (stage / "job").exists():
+                state = "queued"
+            elif all((stage / f"{i:05d}.page").is_file() for i in range(count)):
+                state = "ready"
+        results.append(dict(ep=row["ep"], key=key, state=state))
+    return {"chapters": results}
 
 
 def write(p, b):
@@ -580,6 +628,7 @@ def route(path, b):
         return {
             "serverId": SERVER_ID,
             "jmIndex": True,
+            "chapterStatus": 1,
             "roots": {
                 k: v["name"]
                 for k, v in C["roots"].items()
@@ -720,6 +769,8 @@ def route(path, b):
             )
             require(res.status_code in (200, 204))
         return {"state": "saved"}
+    if path == "/status/chapters":
+        return chapter_status(json.loads(b))
     if path == "/begin":
         m = json.loads(b)
         require(isinstance(m, dict))

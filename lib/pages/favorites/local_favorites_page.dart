@@ -249,12 +249,26 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
           ? Nas.folder(c.title)
           : Nas.seriesTitle(source, c.id, c.title);
     }
-    final path = await Nas.choose(App.rootContext, title: title);
-    if (path == null) return;
+    final local = Nas.local;
+    final path = local ? null : await Nas.choose(App.rootContext, title: title);
+    if (!local && path == null) return;
     int count = 0;
     for (final c in books) {
       final source = c.type.comicSource;
       if (source == null || LocalManager().isDownloading(c.id, c.type)) {
+        continue;
+      }
+      if (local) {
+        final existing = LocalManager().find(c.id, c.type);
+        if (existing != null && existing.chapters == null) continue;
+        LocalManager().addTask(
+          ImagesDownloadTask(
+            source: source,
+            comicId: c.id,
+            comicTitle: c.title,
+          ),
+        );
+        count++;
         continue;
       }
       LocalManager().addTask(
@@ -262,12 +276,12 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
           source,
           c.id,
           c.title,
-          path.forTitle(Nas.seriesTitle(source, c.id, c.title)),
+          path!.forTitle(Nas.seriesTitle(source, c.id, c.title)),
         ),
       );
       count++;
     }
-    App.rootContext.showMessage(message: '已加入 服务器 下载队列 · $count 本');
+    App.rootContext.showMessage(message: '已加入下载队列 · $count 本');
   }
 
   void downloadSelected() =>
@@ -560,7 +574,7 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
                     ),
                   MenuEntry(
                     icon: Icons.download,
-                    text: "下载到服务器",
+                    text: Nas.downloadLabel,
                     onClick: downloadSelected,
                   ),
                   if (selectedComics.length == 1)
@@ -679,7 +693,7 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
                 ),
                 MenuEntry(
                   icon: Icons.download,
-                  text: "下载到服务器",
+                  text: Nas.downloadLabel,
                   onClick: () {
                     downloadBooks([c as FavoriteItem]);
                   },

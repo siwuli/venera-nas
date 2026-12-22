@@ -11,6 +11,7 @@ import 'library_models.dart';
 class LibraryConnection {
   final Map<String, String> data;
   bool indexed = false;
+  bool chapterStatus = false;
   void Function()? onIdentityResolved;
   String get identity => this['serverId'];
 
@@ -21,7 +22,7 @@ class LibraryConnection {
       : 'endpoint:${sha256.convert(utf8.encode(jsonEncode([bridge, url, dav])))}';
 
   bool sameStorage(LibraryConnection other) {
-    if (bridge != other.bridge) return false;
+    if (bridge != other.bridge || davOnly != other.davOnly) return false;
     if (identity.isNotEmpty && other.identity.isNotEmpty) {
       return identity == other.identity;
     }
@@ -30,9 +31,16 @@ class LibraryConnection {
 
   LibraryConnection(this.data);
   String operator [](String k) => data[k] ?? '';
-  bool get bridge => this['mode'] != 'komga';
+  bool get hasDav => !bridge && dav.isNotEmpty;
+  bool get canUpload => bridge || hasDav;
+  bool get davOnly => this['mode'] == 'webdav';
+  bool get bridge => !davOnly && this['mode'] != 'komga';
   String get name => this['name'].isEmpty
-      ? (bridge ? 'Venera Bridge' : 'Komga')
+      ? (bridge
+            ? 'Venera Bridge'
+            : davOnly
+            ? 'WebDAV'
+            : 'Komga')
       : this['name'];
   String get pin => this['pin'].replaceAll(':', '').trim().toLowerCase();
   String get url => this['url'].trim().replaceFirst(RegExp(r'/+$'), '');
@@ -49,7 +57,7 @@ class LibraryConnection {
             pin.isNotEmpty && sha256.convert(c.der).toString() == pin);
   void close() => _client.close(force: true);
   void validate() {
-    for (final base in [url, if (!bridge) dav]) {
+    for (final base in [if (!davOnly) url, if (davOnly || hasDav) dav]) {
       final u = Uri.tryParse(base);
       if (u == null ||
           !['https', 'http'].contains(u.scheme) ||
@@ -69,8 +77,15 @@ class LibraryConnection {
             !url.startsWith('https://'))) {
       throw '证书指纹仅适用于 HTTPS 接收服务，请填 SHA-256';
     }
-    if (this['token'].isEmpty) throw bridge ? '请填写接收令牌' : '请填写 Komga API Key';
-    if (!bridge && (this['user'].isEmpty || this['password'].isEmpty)) {
+    if (bridge && this['token'].isEmpty) throw '请填写接收令牌';
+    if (!bridge &&
+        !davOnly &&
+        this['token'].isEmpty &&
+        (this['email'].isEmpty || this['komgaPassword'].isEmpty)) {
+      throw '请填写 Komga 邮箱和密码或 API Key';
+    }
+    if ((davOnly || hasDav) &&
+        (this['user'].isEmpty || this['password'].isEmpty)) {
       throw '请填写 WebDAV 用户名和密码';
     }
   }
@@ -84,6 +99,7 @@ class LibraryConnection {
     Stream<List<int>>? stream,
   }) async {
     validate();
+    if (webdav && !hasDav || !webdav && davOnly) throw '此连接不支持该操作';
     final base = webdav ? dav : url;
     final req = await _client
         .openUrl(method, Uri.parse('$base$path'))
@@ -95,6 +111,11 @@ class LibraryConnection {
         req.headers.set('Authorization', 'Basic ${base64Encode(credentials)}');
       } else if (bridge) {
         req.headers.set('Authorization', 'Bearer ${this["token"]}');
+      } else if (this['token'].isEmpty) {
+        final auth = utf8.encode(
+          [this['email'], this['komgaPassword']].join(':'),
+        );
+        req.headers.set('Authorization', 'Basic ${base64Encode(auth)}');
       } else {
         req.headers.set('X-API-Key', this['token']);
       }
@@ -139,6 +160,8 @@ class LibraryConnection {
           .join()
           .timeout(const Duration(seconds: 20));
       final code = response.statusCode;
+      // NAS 4/5: locating a directory that does not exist yet returns 400.
+      if (code == 400 && path == '/library/locate') return {'id': null};
       if (code == 401 || code == 403) throw '认证失败或权限不足（$code）';
       if (code < 200 || code >= 300) throw '服务请求失败（$code），请检查地址、目录和权限';
       return raw.isEmpty ? {} : jsonDecode(raw);
@@ -154,11 +177,21 @@ class LibraryConnection {
   }
 
   Future<Map<String, String>> libraries() async {
+    if (davOnly) {
+      validate();
+      final scope = sha256.convert(
+        utf8.encode(jsonEncode([dav, this['user']])),
+      );
+      data['serverId'] = 'webdav:$scope';
+      onIdentityResolved?.call();
+      return {'webdav': name};
+    }
     if (bridge) {
       final reply = await json('POST', '/libraries');
       final id = reply['serverId'];
       if (id is String && id.isNotEmpty) data['serverId'] = 'bridge:$id';
       indexed = reply['jmIndex'] == true;
+      chapterStatus = reply['chapterStatus'] == 1;
       if (identity.isNotEmpty) onIdentityResolved?.call();
       return Map<String, String>.from(reply['roots']);
     }
@@ -434,6 +467,44 @@ class LibraryConnection {
   // A depth-one listing preserves artwork with a different extension or
   // letter case (for example Poster.JPEG) without probing guessed filenames.
   Future<bool> _hasArtwork(String dir) async {
+    final artwork = RegExp(r'^(cover|poster)\.[^.]+$', caseSensitive: false);
+    return (await _davNames(dir)).any(artwork.hasMatch);
+  }
+
+  String _davDirectory(String relative) {
+    final parts = relative.split('/');
+    if (parts.any((s) => s.isEmpty || s.startsWith('.') || s.contains('\\'))) {
+      throw 'WebDAV 目录不合法';
+    }
+    final encoded = parts.map(Uri.encodeComponent).join('/');
+    return '/$encoded';
+  }
+
+  Future<bool> davBookExists(String relative, String file) async {
+    final dir = _davDirectory(relative);
+    final name = Uri.encodeComponent(file);
+    final target = '$dir/$name';
+    final code = await _dav('HEAD', target);
+    if (code == 200) return true;
+    if (code == 404) return false;
+    throw 'WebDAV 查询失败（$code），已停止申请图片';
+  }
+
+  Future<Set<String>> davBookNames(String relative) =>
+      _davNames(_davDirectory(relative), allowMissing: true);
+
+  Future<Set<String>> _davNames(String dir, {bool allowMissing = false}) async {
+    final entries = await _davList(dir, allowMissing: allowMissing);
+    return entries.where((e) => !e.directory).map((e) => e.name).toSet();
+  }
+
+  Future<List<({String name, bool directory})>> davList(String relative) =>
+      _davList(relative.isEmpty ? '' : _davDirectory(relative));
+
+  Future<List<({String name, bool directory})>> _davList(
+    String dir, {
+    bool allowMissing = false,
+  }) async {
     final res = await request(
       'PROPFIND',
       '$dir/',
@@ -444,23 +515,66 @@ class LibraryConnection {
       ),
     );
     final bytes = await readLibraryBytes(res, 4 * 1024 * 1024);
-    if (res.statusCode != 207) throw '无法确认已有封面';
+    if (allowMissing && res.statusCode == 404) return [];
+    if (res.statusCode != 207) throw '无法确认已有文件';
     final xml = XmlDocument.parse(utf8.decode(bytes));
-    if (xml.rootElement.name.local != 'multistatus') throw '无法确认已有封面';
-    final artwork = RegExp(r'^(cover|poster)\.[^.]+$', caseSensitive: false);
+    if (xml.rootElement.name.local != 'multistatus') throw '无法确认已有文件';
+    final entries = <({String name, bool directory})>{};
+    final base = Uri.parse('$dav$dir/');
+    final parent = base.pathSegments.where((s) => s.isNotEmpty).toList();
     var listed = false;
     for (final entry in xml.rootElement.childElements) {
       if (entry.name.local != 'response') continue;
       final href = entry.childElements
           .where((e) => e.name.local == 'href')
           .firstOrNull;
-      if (href == null) throw '无法确认已有封面';
-      final path = Uri.parse(href.innerText.trim()).pathSegments;
-      if (path.isNotEmpty && artwork.hasMatch(path.last)) return true;
+      if (href == null) throw '无法确认已有文件';
+      final uri = base.resolve(href.innerText.trim());
+      final parts = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+      if (parts.length < parent.length ||
+          !parent.asMap().entries.every((p) => parts[p.key] == p.value)) {
+        continue;
+      }
       listed = true;
+      if (parts.length != parent.length + 1) continue;
+      final name = parts.last;
+      if (name.startsWith('.') || name.contains('/') || name.contains('\\')) {
+        continue;
+      }
+      final directory =
+          uri.path.endsWith('/') ||
+          entry.descendants.whereType<XmlElement>().any(
+            (e) => e.name.local == 'collection',
+          );
+      entries.add((name: name, directory: directory));
     }
-    if (!listed) throw '无法确认已有封面';
-    return false;
+    if (!listed) throw '无法确认已有文件';
+    return entries.toList()..sort(
+      (a, b) => a.directory == b.directory
+          ? a.name.compareTo(b.name)
+          : a.directory
+          ? -1
+          : 1,
+    );
+  }
+
+  Future<void> downloadDavBook(String relative, File output) async {
+    if (!relative.toLowerCase().endsWith('.cbz')) throw '只支持 CBZ 文件';
+    final res = await request('GET', _davDirectory(relative), webdav: true);
+    const limit = 1024 * 1024 * 1024;
+    if (res.statusCode != 200 || res.contentLength > limit) {
+      await res.listen(null).cancel();
+      throw '无法读取 CBZ 或文件超过 1 GiB';
+    }
+    int size = 0;
+    await res
+        .timeout(const Duration(seconds: 45))
+        .map((b) {
+          size += b.length;
+          if (size > limit) throw 'CBZ 超过 1 GiB';
+          return b;
+        })
+        .pipe(output.openWrite());
   }
 
   // MKCOL, PUT to a temporary resource, then MOVE without overwriting.

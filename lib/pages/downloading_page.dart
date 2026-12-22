@@ -55,7 +55,7 @@ class _DownloadingPageState extends State<DownloadingPage> {
   @override
   Widget build(BuildContext context) {
     return PopUpWidgetScaffold(
-      title: "服务器下载",
+      title: "下载队列",
       body: LocalManager().downloadingTasks.isEmpty
           ? ListenableBuilder(
               listenable: Nas.changed,

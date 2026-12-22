@@ -2,13 +2,14 @@ name: venera
 description: "A comic app."
 publish_to: 'none'
 
-version: 1.6.3-nas.5+164
+version: 1.6.3-nas.6+165
 
 environment:
   sdk: '>=3.8.0 <4.0.0'
   flutter: 3.41.4
 
 dependencies:
+  archive: ^4.0.7
   flutter:
     sdk: flutter
   # Direct imports in lib/bootstrap_android.dart for the ARM64 build.
@@ -104,7 +105,6 @@ dev_dependencies:
   flutter_to_debian: 
     git:
       url: https://github.com/venera-app/flutter_to_debian.git
-  archive: any
 
 flutter:
   uses-material-design: true

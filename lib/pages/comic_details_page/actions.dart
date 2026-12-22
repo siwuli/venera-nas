@@ -156,6 +156,21 @@ abstract mixin class _ComicPageActions {
       if (selected == null || selected!.isEmpty) return;
       chosen = selected!.map((i) => comic.chapters!.ids.elementAt(i)).toList();
     }
+    if (Nas.local) {
+      if (!LocalManager().isDownloading(comic.id, comic.comicType)) {
+        LocalManager().addTask(
+          ImagesDownloadTask(
+            source: comicSource,
+            comicId: comic.id,
+            comic: comic,
+            chapters: chosen,
+          ),
+        );
+        App.rootContext.showMessage(message: '已加入手机下载队列');
+        update();
+      }
+      return;
+    }
     final folder = Nas.seriesTitle(comicSource, comic.id, comic.title);
     final path =
         destination ?? await Nas.choose(App.rootContext, title: folder);

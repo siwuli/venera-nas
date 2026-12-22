@@ -102,10 +102,7 @@ class _MainPageState extends State<MainPage> {
             label: '默认下载位置',
             onTap: () async {
               final ctx = _navigatorKey!.currentContext!;
-              if (Nas.current == null) {
-                if (!await Nas.configure() || !ctx.mounted) return;
-              }
-              await Nas.choose(ctx, settings: true);
+              await Nas.chooseDefault(ctx);
             },
           ),
           PaneActionEntry(

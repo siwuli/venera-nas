@@ -159,7 +159,7 @@ class NasLibrary {
     final dest = Nas.destinationFor(sourceKey, id);
     if (sourceKey != 'jm' && dest == null) return null;
     final server = Nas.current;
-    if (server == null) return null;
+    if (server == null || server.davOnly) return null;
     final keyword = 'JM$id-';
     try {
       Map<String, String> roots;
@@ -260,7 +260,9 @@ class NasLibrary {
       }
     }
     final server = Nas.current;
-    if (server == null) return;
+    // Direct Komga users should not paginate every library in the background
+    // just to populate a source-specific lookup. Resolve titles on demand.
+    if (server == null || !server.bridge) return;
     _indexing = true;
     try {
       final roots = await server.libraries();

@@ -8,10 +8,27 @@ class ServerPage extends StatefulWidget {
 
 class _ServerPageState extends State<ServerPage> {
   late final fields = {
-    for (final k in ['name', 'url', 'token', 'pin', 'dav', 'user', 'password'])
+    for (final k in [
+      'name',
+      'url',
+      'token',
+      'pin',
+      'dav',
+      'user',
+      'password',
+      'email',
+      'komgaPassword',
+    ])
       k: TextEditingController(text: Nas.current?[k] ?? ''),
   };
-  bool bridge = Nas.current?.bridge ?? true;
+  String mode = Nas.current?.bridge == true
+      ? 'bridge'
+      : Nas.current?['mode'] ?? 'komga';
+  bool get bridge => mode == 'bridge';
+  bool get davOnly => mode == 'webdav';
+  bool upload = Nas.current?.hasDav ?? false;
+  bool apiKey = Nas.current?.bridge == false && Nas.current?['token'] != '';
+  bool get needsDav => davOnly || mode == 'komga' && upload;
   bool plain = Nas.current?['plain'] == 'yes';
   bool busy = false;
   bool ok = false;
@@ -26,16 +43,21 @@ class _ServerPageState extends State<ServerPage> {
   }
 
   LibraryConnection candidate() => LibraryConnection({
-    'mode': bridge ? 'bridge' : 'komga',
+    'mode': mode,
     'plain': plain ? 'yes' : 'no',
     for (final k in [
       'name',
-      'url',
-      'token',
+      if (!davOnly) 'url',
+      if (bridge || mode == 'komga' && apiKey) 'token',
+      if (mode == 'komga' && !apiKey) ...['email', 'komgaPassword'],
       if (bridge) 'pin',
-      if (!bridge) ...['dav', 'user', 'password'],
+      if (needsDav) ...['dav', 'user', 'password'],
     ])
-      k: k == 'password' ? fields[k]!.text : fields[k]!.text.trim(),
+      k: (k == 'password' || k == 'komgaPassword')
+          ? fields[k]!.text
+          : (k == 'url' && mode == 'komga'
+                ? fields[k]!.text.trim().split('/#/').first
+                : fields[k]!.text.trim()),
   });
   void reset() {
     setState(() {
@@ -43,6 +65,40 @@ class _ServerPageState extends State<ServerPage> {
       message = null;
       roots = {};
     });
+  }
+
+  Future<void> disconnect() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('断开漫画库连接？'),
+        content: const Text('将清除本机保存的连接凭据、默认远程目录和最近入库列表。保留手机和服务器上的漫画。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('断开连接'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    setState(() => busy = true);
+    try {
+      await Nas.disconnect();
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          ok = false;
+          message = e is String ? e : '无法清除本机连接';
+        });
+      }
+    }
   }
 
   Future<void> test(bool save) async {
@@ -63,7 +119,7 @@ class _ServerPageState extends State<ServerPage> {
     try {
       final libs = await server.libraries();
       if (libs.isEmpty) throw '没有可访问的漫画库';
-      if (!bridge) await server.checkDav();
+      if (server.hasDav) await server.checkDav();
       if (!mounted) return;
       if (save) {
         if (LocalManager().downloadingTasks.isNotEmpty) throw '队列有任务，暂时无法更换连接';
@@ -118,7 +174,7 @@ class _ServerPageState extends State<ServerPage> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('下载服务器')),
+      appBar: AppBar(title: const Text('连接漫画库')),
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
@@ -126,28 +182,23 @@ class _ServerPageState extends State<ServerPage> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
               children: [
-                SegmentedButton<bool>(
-                  segments: const [
-                    ButtonSegment(
-                      value: true,
-                      label: Text('接收服务'),
-                      icon: Icon(Icons.dns_outlined),
-                    ),
-                    ButtonSegment(
-                      value: false,
-                      label: Text('Komga'),
-                      icon: Icon(Icons.menu_book_outlined),
-                    ),
+                DropdownButtonFormField<String>(
+                  initialValue: mode,
+                  decoration: const InputDecoration(labelText: '连接方式'),
+                  items: const [
+                    DropdownMenuItem(value: 'komga', child: Text('Komga')),
+                    DropdownMenuItem(value: 'webdav', child: Text('WebDAV')),
+                    DropdownMenuItem(value: 'bridge', child: Text('接收服务（可选）')),
                   ],
-                  selected: {bridge},
-                  onSelectionChanged: busy
+                  onChanged: busy
                       ? null
-                      : (s) {
-                          if (s.first == bridge) return;
-                          bridge = s.first;
-                          for (final c in fields.values) {
-                            c.clear();
+                      : (v) {
+                          if (v == null || v == mode) return;
+                          if (bridge || v == 'bridge') {
+                            fields['token']!.clear();
+                            fields['url']!.clear();
                           }
+                          mode = v;
                           plain = false;
                           reset();
                         },
@@ -155,33 +206,68 @@ class _ServerPageState extends State<ServerPage> {
                 const SizedBox(height: 14),
                 Text(
                   bridge
-                      ? '服务器直接下载可用的图片。需要图源处理时，手机按页中转。'
-                      : '用 Komga API 选择漫画库，通过 WebDAV 流式写入 CBZ。请将 WebDAV 指向漫画库目录或其父目录。',
-                  style: TextStyle(
-                    color: scheme.onSurfaceVariant,
-                    height: 1.55,
+                      ? '已有 Venera 接收服务时使用。服务器可直接下载部分图源。'
+                      : davOnly
+                      ? '连接已有 WebDAV 文件夹，上传 CBZ，或将书库中的 CBZ 保存到手机阅读。'
+                      : '使用已有 Komga 账号浏览、阅读和同步进度。图源下载默认保存在手机上。',
+                  style: TextStyle(color: scheme.onSurfaceVariant),
+                ),
+                if (!davOnly)
+                  input(
+                    'url',
+                    bridge ? '接收服务 URL' : 'Komga 地址',
+                    Icons.link,
+                    hint: 'https://example.org',
                   ),
-                ),
-                input('name', '显示名称', Icons.label_outline, hint: '例如 家里的 NAS'),
-                input(
-                  'url',
-                  bridge ? '接收服务 URL' : 'Komga URL',
-                  Icons.link,
-                  hint: 'https://example.org',
-                ),
-                input(
-                  'token',
-                  bridge ? '接收令牌' : 'Komga API Key',
-                  Icons.key,
-                  secret: true,
-                ),
+                if (mode == 'komga') ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('使用 API Key'),
+                    value: apiKey,
+                    onChanged: busy
+                        ? null
+                        : (v) {
+                            apiKey = v;
+                            reset();
+                          },
+                  ),
+                  if (!apiKey) ...[
+                    input('email', 'Komga 邮箱', Icons.person_outline),
+                    input(
+                      'komgaPassword',
+                      'Komga 密码',
+                      Icons.lock_outline,
+                      secret: true,
+                    ),
+                  ],
+                ],
+                if (bridge || mode == 'komga' && apiKey)
+                  input(
+                    'token',
+                    bridge ? '接收令牌' : 'Komga API Key',
+                    Icons.key,
+                    secret: true,
+                  ),
                 if (bridge)
                   input(
                     'pin',
                     '自签名证书 SHA-256（可选）',
                     Icons.verified_user_outlined,
                   ),
-                if (!bridge) ...[
+                if (mode == 'komga')
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('通过 WebDAV 写入书库'),
+                    subtitle: const Text('可选。仅在已有可写的漫画目录时开启。'),
+                    value: upload,
+                    onChanged: busy
+                        ? null
+                        : (v) {
+                            upload = v;
+                            reset();
+                          },
+                  ),
+                if (needsDav) ...[
                   input(
                     'dav',
                     'WebDAV 根目录 URL',
@@ -196,8 +282,9 @@ class _ServerPageState extends State<ServerPage> {
                     secret: true,
                   ),
                 ],
-                if (fields['url']!.text.startsWith('http:') ||
-                    (!bridge && fields['dav']!.text.startsWith('http:')))
+                input('name', '显示名称（可选）', Icons.label_outline),
+                if (!davOnly && fields['url']!.text.startsWith('http:') ||
+                    needsDav && fields['dav']!.text.startsWith('http:'))
                   CheckboxListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('允许明文 HTTP'),
@@ -248,6 +335,11 @@ class _ServerPageState extends State<ServerPage> {
                     ),
                   ],
                 ),
+                if (Nas.current != null)
+                  TextButton(
+                    onPressed: busy ? null : disconnect,
+                    child: const Text('断开连接'),
+                  ),
                 const SizedBox(height: 10),
                 Text(
                   '连接凭据仅保存在应用私有目录，不随 Venera 备份同步。',

@@ -1,0 +1,203 @@
+import 'dart:io';
+import 'package:venera/network/library_models.dart';
+import 'package:venera/network/chapter_preflight.dart';
+import 'package:venera/network/library_connection.dart';
+
+void check(bool result, String message) {
+  if (!result) throw StateError(message);
+  print('PASS $message');
+}
+
+class MockServer extends LibraryConnection {
+  MockServer() : super({}) {
+    chapterStatus = true;
+  }
+  @override
+  Future<String?> locate(String root, String path) async => 'series';
+  @override
+  Future<({LibrarySeries series, List<LibraryBook> books})> seriesDetail(
+    String id,
+  ) async => (
+    series: LibrarySeries.fromJson({}),
+    books: [
+      LibraryBook.fromJson({'name': '00001 Title [b4575a44c1b8cd96].cbz'}),
+    ],
+  );
+  final completed = <String>{};
+  int batches = 0, finishes = 0;
+  bool corrupt = false;
+  String? running;
+  String? ready;
+  void Function()? duringQuery;
+
+  @override
+  Future<dynamic> json(String method, String path, [Object? body]) async {
+    if (path.startsWith('/finish/')) {
+      finishes++;
+      return {'state': 'done'};
+    }
+    if (method != 'POST' || path != '/status/chapters') throw StateError(path);
+    batches++;
+    duringQuery?.call();
+    if (corrupt) return {'chapters': []};
+    final rows = (body as Map)['chapters'] as List;
+    if (rows.length > 128) throw StateError('oversized');
+    return {
+      'chapters': rows.map((row) {
+        final ep = row['ep'] as String;
+        var state = completed.contains(ep) ? 'done' : 'missing';
+        if (ep == running) {
+          running = null;
+          completed.add(ep);
+          state = 'queued';
+        } else if (ep == ready) {
+          state = 'ready';
+        }
+        return {'ep': ep, 'state': state, 'key': 'a' * 64};
+      }).toList(),
+    };
+  }
+}
+
+ChapterPreflight plan(LibraryConnection server, int count) => ChapterPreflight(
+  server: server,
+  root: 'Books',
+  path: 'Series',
+  davDirectory: 'Books/Series',
+  source: 'demo',
+  id: 'serial',
+  chapters: List.generate(count, (i) => (ep: 'ep$i', number: i + 1)),
+);
+
+Future<void> main() async {
+  final server = MockServer();
+  final calls = <String>[];
+  var skipped = 0, paused = false;
+  Future<void> run(ChapterPreflight job) async {
+    for (var i = 0; i < job.chapters.length; i++) {
+      await job.loadIfMissing(
+        i,
+        'Title',
+        check: () {
+          if (paused) throw 'paused';
+        },
+        waiting: (_) {},
+        skipped: (_) {
+          skipped++;
+        },
+        load: () async {
+          calls.add(job.chapters[i].ep);
+          return 1;
+        },
+      );
+    }
+  }
+
+  server.completed.addAll(List.generate(36, (i) => 'ep$i'));
+  await run(plan(server, 49));
+  check(
+    skipped == 36 &&
+        calls.length == 13 &&
+        calls.first == 'ep36' &&
+        server.batches == 1,
+    'resume 36/49: 13 page-list calls',
+  );
+  server.completed.addAll(calls);
+  calls.clear();
+  await run(plan(server, 49));
+  check(calls.isEmpty, 'fresh task after restart: zero page-list calls');
+  server.completed.remove('ep7');
+  await run(plan(server, 49));
+  check(
+    calls.length == 1 && calls.single == 'ep7',
+    'deleted archive goes back into missing list',
+  );
+  calls.clear();
+  server.running = 'ep7';
+  server.ready = 'ep9';
+  server.completed.remove('ep9');
+  await run(plan(server, 49));
+  check(
+    calls.isEmpty && server.finishes == 1,
+    'server job or complete staging never requests tickets',
+  );
+  server.completed.addAll(List.generate(257, (i) => 'ep$i'));
+  server.ready = null;
+  server.batches = 0;
+  await run(plan(server, 257));
+  check(server.batches == 3 && calls.isEmpty, 'multiple batches');
+  Future<void> blocked(String label) async {
+    var failed = false;
+    try {
+      await run(plan(server, 1));
+    } on String {
+      failed = true;
+    }
+    check(failed && calls.isEmpty, label);
+  }
+
+  server.completed.clear();
+  server.corrupt = true;
+  await blocked('malformed response stops before source');
+  server.corrupt = false;
+  server.duringQuery = () {
+    paused = true;
+  };
+  await blocked('pause during check stops before source');
+  server.duringQuery = null;
+  paused = false;
+  server.chapterStatus = false;
+  final old = plan(server, 1);
+  old.completed.add('ep0');
+  await run(old);
+  check(calls.isEmpty, 'legacy checkpoint skips paid chapter');
+  server.indexed = true;
+  await run(plan(server, 1));
+  check(calls.isEmpty, 'legacy Komga filename skips paid chapter');
+
+  final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  final base = 'http://127.0.0.1:${http.port}';
+  final dav = LibraryConnection({
+    'mode': 'komga',
+    'url': base,
+    'dav': '$base/dav',
+    'token': 'x',
+    'user': 'u',
+    'password': 'p',
+    'plain': 'yes',
+  });
+  final one = plan(dav, 1);
+  var code = 200;
+  http.listen((r) async {
+    await r.drain<void>();
+    if (r.method == 'HEAD') {
+      r.response.statusCode = code;
+    } else if (r.method == 'PROPFIND') {
+      r.response.statusCode = 207;
+      r.response.write(
+        '<multistatus xmlns="DAV:"><response><href>/dav/Books/Series/old%20%5B${one.tag("ep0")}%5D.cbz</href></response></multistatus>',
+      );
+    } else {
+      r.response.statusCode = 500;
+    }
+    await r.response.close();
+  });
+  try {
+    await run(one);
+    check(calls.isEmpty, 'WebDAV HEAD hits before tickets');
+    code = 404;
+    await run(plan(dav, 1));
+    check(calls.isEmpty, 'renamed WebDAV archive matched by tag');
+    code = 503;
+    var failed = false;
+    try {
+      await run(plan(dav, 1));
+    } on String {
+      failed = true;
+    }
+    check(failed && calls.isEmpty, 'WebDAV server error stops before source');
+  } finally {
+    dav.close();
+    await http.close(force: true);
+  }
+}

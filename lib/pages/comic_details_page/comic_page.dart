@@ -117,6 +117,10 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   }
 
   Future<void> _fillMissing() async {
+    if (Nas.local) {
+      download(fill: true);
+      return;
+    }
     if (_filling || _librarySeriesId == null) return;
     setState(() => _filling = true);
     try {
@@ -135,6 +139,11 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   }) async {
     final serial = ++_lookup;
     final server = Nas.current;
+    if (server == null || server.davOnly) {
+      _checkingLibrary = false;
+      if (mounted) update();
+      return false;
+    }
     try {
       final seriesId = !force && _librarySeriesId != null
           ? _librarySeriesId
@@ -148,7 +157,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       final detail = seriesId == null
           ? null
           : live || force
-          ? await server?.seriesDetail(seriesId)
+          ? await server.seriesDetail(seriesId)
           : await NasLibrary.ensureSeries(seriesId);
       if (!mounted || serial != _lookup || server != Nas.current) return false;
       if ((live || force) && detail != null) {
@@ -176,6 +185,16 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   }
 
   Set<int> get _downloadedChapterIndexes {
+    if (Nas.local) {
+      final saved = LocalManager().find(comic.id, comic.comicType);
+      if (saved == null) return {};
+      if (comic.chapters == null) return {0};
+      final have = saved.downloadedChapters.toSet();
+      return {
+        for (final (i, ep) in comic.chapters!.ids.indexed)
+          if (have.contains(ep)) i,
+      };
+    }
     final books = _libraryBooks;
     if (books == null || books.isEmpty) return const {};
     final chapters = comic.chapters;
@@ -199,7 +218,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     final colors = context.colorScheme;
     final total = comic.chapters?.length ?? 1;
     final busy = LocalManager().isDownloading(comic.id, comic.comicType);
-    final unknown = _lookupFailed;
+    final unknown = !Nas.local && _lookupFailed;
     final color = complete
         ? colors.primary
         : partial
@@ -207,14 +226,18 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
         : colors.onSurfaceVariant;
     final text = busy
         ? '下载中'
-        : _checkingLibrary || _filling
+        : (!Nas.local && _checkingLibrary) || _filling
         ? '正在检查漫画库'
         : unknown
         ? '暂时无法核对章节'
         : complete
-        ? '已入库'
+        ? Nas.local
+              ? '已下载到手机'
+              : '已入库'
         : partial
         ? '有新章节'
+        : Nas.current?.davOnly == true && !Nas.local
+        ? 'WebDAV · 下载前核对章节'
         : '未下载';
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
@@ -375,11 +398,13 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     );
     unawaited(_resolveLibraryCopy());
     Nas.changed.addListener(_onNasChanged);
+    LocalManager().addListener(update);
   }
 
   @override
   void dispose() {
     Nas.changed.removeListener(_onNasChanged);
+    LocalManager().removeListener(update);
     scrollController.removeListener(onScroll);
     super.dispose();
   }
@@ -621,14 +646,17 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     bool isMobile = context.width < changePoint;
     bool hasHistory = history != null && (history!.ep > 1 || history!.page > 1);
     final missingChapters = _missingChapterCount;
-    final complete = _libraryBooks != null && missingChapters == 0;
-    final partial = _libraryBooks != null && missingChapters > 0;
-    final hideDownload = isDownloaded || complete;
+    final known = Nas.local
+        ? _downloadedChapterIndexes.isNotEmpty
+        : _libraryBooks != null;
+    final complete = known && missingChapters == 0;
+    final partial = known && missingChapters > 0;
+    final hideDownload = complete;
     final downloadLabel = _filling
         ? '正在核对'
         : partial
         ? '补齐 $missingChapters 章'
-        : '下载到服务器';
+        : Nas.downloadLabel;
     return SliverLazyToBoxAdapter(
       child: Column(
         children: [
@@ -703,13 +731,18 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
                 children: [
                   Expanded(
                     child: Text(
-                      _originalPath?.display ?? '补齐时请选择原目录',
+                      Nas.local
+                          ? '手机本地'
+                          : _originalPath?.display ?? '补齐时请选择原目录',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ),
-                  TextButton(onPressed: download, child: const Text('选章节和目录')),
+                  TextButton(
+                    onPressed: download,
+                    child: Text(Nas.local ? '选章节' : '选章节和目录'),
+                  ),
                 ],
               ),
             ),
@@ -1160,7 +1193,7 @@ class _SelectDownloadChapterState extends State<_SelectDownloadChapter> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: Appbar(
-        title: const Text("下载到服务器"),
+        title: Text(Nas.downloadLabel),
         backgroundColor: context.colorScheme.surfaceContainerLow,
       ),
       body: Column(
