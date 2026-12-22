@@ -103,6 +103,7 @@ class ChapterPreflight {
     String title, {
     required void Function() check,
     required void Function(String key) waiting,
+    void Function(Map status)? observing,
     required void Function(String key) skipped,
     required Future<T> Function() load,
   }) async {
@@ -159,6 +160,7 @@ class ChapterPreflight {
           if (status['state'] != 'queued') throw '无法确认旧任务状态';
           wasQueued = true;
           waiting(key);
+          observing?.call(status);
           await Future<void>.delayed(const Duration(milliseconds: 1100));
           check();
         }
@@ -183,9 +185,22 @@ class ChapterPreflight {
           skipped(status.key);
           return null;
         }
-        // Old direct jobs can outlive the app. Wait for the server without
-        // asking the source for fresh tickets or replacing its existing job.
-        await Future<void>.delayed(const Duration(milliseconds: 1100));
+        // Watch a previous session's in-flight job through to its terminal
+        // status before querying the archive. A failure must not buy tickets.
+        if (observing != null && server.transferStatus) {
+          while (true) {
+            final row = await server.json('POST', '/status/${status.key}', {});
+            check();
+            if (row is! Map) throw '无法读取服务器进度';
+            if (row['state'] == 'gone') break;
+            observing(row);
+            if (row['state'] != 'queued') throw '服务器任务已停止，请检查后重试';
+            await Future<void>.delayed(const Duration(seconds: 1));
+            check();
+          }
+        } else {
+          await Future<void>.delayed(const Duration(milliseconds: 1100));
+        }
         check();
         await _query(index, single: true);
       }

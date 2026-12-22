@@ -239,6 +239,78 @@ class TestBridge(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.begin(root="Alias")
 
+    def test_ticket_tied_to_origin(self):
+        item = dict(url="https://example.org/image", headers={
+            "X-Image-Ticket": "temp", "User-Agent": "reader", "Cookie": "secret",
+            "Authorization": "private"})
+        self.assertEqual(self.b.direct_headers(item), {"x-image-ticket": "temp", "user-agent": "reader"})
+        with self.assertRaises(ValueError):
+            self.b.direct_headers(item | dict(url="http://example.org/image"))
+        with self.assertRaises(ValueError):
+            self.b.direct_headers(item | dict(headers={"X-Image-Ticket": "bad\r\nheader"}))
+        from unittest.mock import MagicMock
+        first, second = MagicMock(), MagicMock()
+        first.getresponse.return_value.status = 302
+        first.getresponse.return_value.getheader.return_value = "https://cdn.example.org/image"
+        reply = second.getresponse.return_value
+        reply.status, reply.length = 200, len(self.image)
+        reply.read.return_value = self.image
+        with patch.object(self.b.socket, "getaddrinfo", return_value=[(0,0,0,0,("8.8.8.8", 443))]), \
+                patch.object(self.b.http.client,"HTTPSConnection",side_effect=[first,second]):
+            self.assertEqual(self.b.fetch(item), self.image)
+        self.assertIn("x-image-ticket", first.request.call_args.kwargs["headers"])
+        self.assertNotIn("x-image-ticket", second.request.call_args.kwargs["headers"])
+
+    def test_live_progress_and_failure(self):
+        item = dict(url="https://example.org/secret-link", headers={"X-Image-Ticket":"private-ticket"})
+        first = self.begin(items=[item, item])
+        key = first["key"]
+        self.assertEqual(first["phase"], "queued")
+        def status():
+            return self.b.route("/status/" + key, b"")
+        observed = []
+        def fetch(_):
+            observed.append(status())
+            if len(observed) == 2:
+                raise self.b.TransferError("http_403")
+            return self.image
+        with patch.object(self.b, "fetch", side_effect=fetch):
+            self.b.process_job(*self.b.jobs.get_nowait())
+        self.assertEqual([r["page"] for r in observed], [1, 2])
+        self.assertEqual(observed[1]["phase"], "downloading")
+        self.assertEqual(observed[1]["saved"], 1)
+        self.assertEqual(observed[1]["size"], len(self.image))
+        self.assertEqual(status()["phase"], "failed")
+        self.assertEqual(status()["error"], "http_403")
+        self.assertEqual(status()["received"], [0])
+        self.b.snapshots.clear()
+        self.b.restore_jobs()
+        panel = self.b.route("/status/tasks", b"")
+        self.assertEqual(panel["tasks"][0]["error"], "http_403")
+        self.assertNotIn("secret-link", str(panel))
+        self.assertNotIn("private-ticket", str(panel))
+        self.assertFalse((self.b.STAGE / key / "job").exists())
+        self.begin(items=[item, item])
+        with patch.object(self.b, "fetch",return_value=self.image) as mocked:
+            self.b.process_job(*self.b.jobs.get_nowait())
+        self.assertEqual(mocked.call_count, 1)
+        row = self.b.route("/status/tasks", b"")["tasks"][0]
+        self.assertEqual((row["phase"],row["saved"],row["size"]),("done",2,2*len(self.image)))
+        self.assertNotIn("error", row)
+
+    def test_direct_disabled_and_stale_worker(self):
+        item = dict(url="https://example.org",headers={})
+        self.b.C["direct"]=False
+        self.assertFalse(self.b.route("/libraries",b"")["direct"])
+        self.assertEqual(self.begin(items=[item,item])["phase"], "relay")
+        self.b.C["direct"]=True
+        key = self.begin(items=[item,item])["key"]
+        self.b.route("/pause/"+key,b"")
+        self.b.process_job(*self.b.jobs.get_nowait())
+        self.assertEqual(self.b.route("/status/"+key,b"")["phase"],"paused")
+        self.b.route("/cancel/"+key,b"")
+        self.assertEqual(self.b.route("/status/tasks", b"")["tasks"], [])
+
     def test_resume_finish(self):
         key = self.begin()["key"]
         self.b.route("/page/" + key + "/1", self.image)

@@ -26,12 +26,14 @@ class MockServer extends LibraryConnection {
   final completed = <String>{};
   int batches = 0, finishes = 0;
   bool corrupt = false;
+  final updates = <Map>[];
   String? running;
   String? ready;
   void Function()? duringQuery;
 
   @override
   Future<dynamic> json(String method, String path, [Object? body]) async {
+    if (path == '/status/${"a" * 64}') return updates.removeAt(0);
     if (path.startsWith('/finish/')) {
       finishes++;
       return {'state': 'done'};
@@ -121,6 +123,35 @@ Future<void> main() async {
     calls.isEmpty && server.finishes == 1,
     'server job or complete staging never requests tickets',
   );
+  server.transferStatus = true;
+  server.running = 'ep0';
+  server.updates.addAll([
+    {'state': 'queued', 'phase': 'downloading', 'saved': 3},
+    {'state': 'relay', 'phase': 'failed', 'error': 'http_403'},
+  ]);
+  final observed = <String>[];
+  var stopped = false;
+  try {
+    await plan(server, 1).loadIfMissing(
+      0,
+      'Title',
+      check: () {},
+      waiting: (_) {},
+      skipped: (_) {},
+      observing: (row) => observed.add(row['phase']),
+      load: () async {
+        calls.add('ep0');
+        return 1;
+      },
+    );
+  } on String {
+    stopped = true;
+  }
+  check(
+    stopped && observed.join(',') == 'downloading,failed' && calls.isEmpty,
+    'restored task shows progress and failure without reapplying for tickets',
+  );
+  server.transferStatus = false;
   server.completed.addAll(List.generate(257, (i) => 'ep$i'));
   server.ready = null;
   server.batches = 0;

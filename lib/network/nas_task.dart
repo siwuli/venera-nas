@@ -37,6 +37,64 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
   String? storageScope;
   Future<void>? stopping;
   bool cancelled = false;
+  String? _loadedEp, _approvedEp;
+  Future<Res<List<String>>>? _pages;
+  String? relayReason;
+  bool serverRunning = false;
+  bool get canRefresh => isError && _pages != null;
+
+  void approveRelay() {
+    if (!isPaused || relayReason == null || Nas.current?.policy != 'ask') {
+      return;
+    }
+    _approvedEp = _loadedEp;
+    resume();
+  }
+
+  void refreshChapter() {
+    if (!canRefresh) return;
+    _pages = null;
+    _approvedEp = null;
+    resume();
+  }
+
+  // Reuse the same tickets for manual fallback, retries and quick pauses.
+  // Never put temporary page credentials in the persisted queue.
+  Future<Res<List<String>>> loadPages(String ep) async {
+    if (_loadedEp != ep) {
+      _loadedEp = ep;
+      _approvedEp = null;
+      _pages = null;
+    }
+    final request = _pages ??= source.loadComicPages!(
+      id,
+      comic!.chapters == null ? null : ep,
+    );
+    try {
+      final result = await request;
+      if ((result.error || result.data.isEmpty) && identical(request, _pages)) {
+        _pages = null;
+      }
+      return result;
+    } catch (_) {
+      if (identical(request, _pages)) _pages = null;
+      throw '图源请求失败，请检查登录和网络';
+    }
+  }
+
+  void requireRelay(String reason, String label) {
+    if (_approvedEp == _loadedEp && _loadedEp != null) return;
+    switch (Nas.current!.policy) {
+      case 'auto':
+        return;
+      case 'server':
+        throw '$label · $reason。仅服务器模式已暂停';
+      default:
+        relayReason = reason;
+        throw '$label · $reason。已暂停，等待确认';
+    }
+  }
+
   @override
   LocalComic toLocalComic() => throw UnsupportedError('Remote book');
   @override
@@ -117,6 +175,8 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     final run = ++epoch;
     isPaused = false;
     isError = false;
+    relayReason = null;
+    serverRunning = false;
     runRecorder();
     update('正在连接漫画库');
     try {
@@ -136,51 +196,33 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       stopRecorder();
       isPaused = true;
       isError = true;
+      serverRunning = false;
       update(e is String ? e : '下载失败，请检查图源后重试');
     }
   }
 
-  Future<List<Map>?> direct(List<String> pages, String ep, int run) async {
+  Future<({List<Map>? items, String? reason})> direct(
+    List<String> pages,
+    String ep,
+    int run,
+  ) async {
+    final server = Nas.current!;
     final items = <Map>[];
     for (final page in pages) {
       check(run);
       final cfg = await source.getImageLoadingConfig?.call(page, id, ep) ?? {};
-      if (cfg['modifyImage'] != null ||
-          cfg['onResponse'] != null ||
-          cfg['onLoadFailed'] != null ||
-          cfg['data'] != null ||
-          (cfg['method'] ?? 'GET') != 'GET') {
-        for (final v in cfg.values.whereType<JSInvokable>()) {
+      try {
+        check(run);
+        final result = directImage(server, page, cfg, webUA);
+        if (result.item == null) return (items: null, reason: result.reason);
+        items.add(result.item!);
+      } finally {
+        for (final v in cfg.values.whereType<JSInvokable>().toSet()) {
           v.free();
         }
-        return null;
       }
-      final uri = Uri.tryParse(cfg['url'] ?? page);
-      if (uri == null ||
-          !['https', 'http'].contains(uri.scheme) ||
-          uri.host.isEmpty ||
-          uri.userInfo.isNotEmpty) {
-        return null;
-      }
-      final headers = <String, String>{'user-agent': webUA};
-      for (final entry in (cfg['headers'] as Map? ?? {}).entries) {
-        final name = entry.key.toString().toLowerCase();
-        if (['cookie', 'authorization', 'proxy-authorization'].contains(name)) {
-          return null;
-        }
-        if ([
-          'user-agent',
-          'referer',
-          'origin',
-          'accept',
-          'accept-language',
-        ].contains(name)) {
-          headers[name] = entry.value.toString();
-        }
-      }
-      items.add({'url': uri.toString(), 'headers': headers});
     }
-    return items;
+    return (items: items, reason: null);
   }
 
   Future<void> relay(
@@ -189,7 +231,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     List<String> pages,
     String ep,
     String label,
+    void Function(int) receivedPages,
   ) async {
+    serverRunning = false;
     final received = (state['received'] as List).toSet();
     final key = state['key'];
     int next = 0;
@@ -214,7 +258,8 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
             if (result['state'] != 'saved') throw '临时任务已过期，请重新开始';
             onData(data.length);
             received.add(i);
-            update('图源中转 · $label · ${received.length}/${pages.length} 页');
+            receivedPages(received.length);
+            update('手机中转 · $label · ${received.length}/${pages.length} 页');
             break;
           } catch (e) {
             check(run);
@@ -228,7 +273,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       }
     }
 
-    update('图源中转 · $label · 请保持应用运行');
+    update('手机中转 · $label · 请保持应用运行');
     await Future.wait([send(), send()]);
     check(run);
     if ((await Nas.call('/finish/$key'))['state'] != 'done') throw '入库未完成，请重试';
@@ -253,11 +298,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     if (wanted.isEmpty || !ids.toSet().containsAll(wanted)) {
       throw '章节列表已更改，请重新选择';
     }
-    final pending =
-        <
-          String,
-          ({Map<String, dynamic> meta, List<String> pages, String label})
-        >{};
+    if (server.bridge && !server.serverDirect && server.policy == 'server') {
+      throw '接收服务已关闭直下，未申请图片';
+    }
     int done = 0;
     bool coverTried = false;
     bool coverSent = false;
@@ -290,6 +333,12 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     }
 
     void completed(String key, String ep) {
+      if (_loadedEp == ep) {
+        _pages = null;
+        _loadedEp = null;
+        _approvedEp = null;
+      }
+      serverRunning = false;
       completedEpisodes.add(ep);
       active.remove(key);
       progress = ++done / wanted.length;
@@ -324,14 +373,30 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     for (final (position, chapter) in preflight.chapters.indexed) {
       final ep = chapter.ep;
       final index = chapter.number - 1;
-      final label = '${position + 1}/${wanted.length} 章';
+      final label = '第 ${chapter.number} 章（${position + 1}/${wanted.length}）';
+      void showServer(Map state, int total) {
+        final saved =
+            state['saved'] ?? (state['received'] as List?)?.length ?? 0;
+        if (saved is! int || total <= 0 || saved < 0 || saved > total) {
+          throw '服务器进度数据异常';
+        }
+        serverRunning = true;
+        progress = (done + saved / total) / wanted.length;
+        update('${bridgePhase(state)} · $label · $saved/$total 页');
+      }
+
       final result = await preflight.loadIfMissing(
         position,
         all[ep]!,
         check: () => check(run),
         waiting: (key) {
           if (active.add(key)) LocalManager().saveCurrentDownloadingTasks();
+          serverRunning = true;
           update('等待已有服务器任务 · $label');
+        },
+        observing: (row) {
+          if (row['phase'] == 'failed') throw '$label · ${bridgeError(row)}';
+          if (row['count'] is int) showServer(row, row['count']);
         },
         skipped: (key) {
           message = '已入库 · $label';
@@ -340,7 +405,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         load: () {
           update('解析图源 · $label');
           check(run);
-          return source.loadComicPages!(id, info.chapters == null ? null : ep);
+          return loadPages(ep);
         },
       );
       check(run);
@@ -430,33 +495,72 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         await checkpoint(tag, ep);
         continue;
       }
-      final items = await direct(pages, ep, run);
+      final attempt = _approvedEp == ep
+          ? (items: null, reason: null)
+          : await direct(pages, ep, run);
       check(run);
-      final body = <String, dynamic>{...meta, 'items': items};
+      if (attempt.reason != null) requireRelay(attempt.reason!, label);
+      final body = <String, dynamic>{...meta, 'items': attempt.items};
       final artwork = coverData;
-      if (!coverSent && artwork != null) {
-        body['cover'] = base64Encode(artwork);
+      if (!coverSent && artwork != null) body['cover'] = base64Encode(artwork);
+      var state = await Nas.call('/begin', body);
+      final key = state['key'];
+      if (key is! String || !RegExp(r'^[a-f0-9]{64}$').hasMatch(key)) {
+        throw '服务器未返回有效的任务编号';
       }
-      final state = await Nas.call('/begin', body);
-      final key = state['key'] as String;
       if (epoch != run) {
         await Nas.call('/${cancelled ? 'cancel' : 'pause'}/$key');
         return;
       }
-      if (state['state'] != 'done') coverSent = true;
-      if (state['state'] == 'done') {
-        await checkpoint(key, ep);
-        continue;
+      if (state['state'] != 'done') {
+        coverSent = true;
+        active.add(key);
+        await LocalManager().saveCurrentDownloadingTasks();
+        check(run);
       }
-      active.add(key);
-      await LocalManager().saveCurrentDownloadingTasks();
-      check(run);
-      if (state['state'] == 'queued') {
-        pending[key] = (meta: meta, pages: pages, label: label);
-      } else {
-        await relay(run, state, pages, ep, label);
-        await checkpoint(key, ep);
+      // Follow this chapter immediately. Never request tickets for later
+      // chapters while this one is waiting on the server or the reader.
+      while (state['state'] == 'queued') {
+        showServer(state, pages.length);
+        await Future<void>.delayed(const Duration(seconds: 1));
+        check(run);
+        state = await Nas.call('/status/$key');
+        check(run);
+        if (state['state'] == 'gone') {
+          // A finished Bridge job loses its staging directory. Confirm the
+          // archive exists without sending any page URLs again.
+          state = await Nas.call('/begin', meta);
+          check(run);
+          if (state['state'] == 'relay') throw '$label · 服务器任务已丢失，请重试';
+        }
       }
+      if (state['state'] == 'relay') {
+        final reason = state['phase'] == 'failed'
+            ? bridgeError(state)
+            : '接收服务未能直下';
+        final received = (state['received'] as List).length;
+        progress = (done + received / pages.length) / wanted.length;
+        if (state['phase'] == 'failed' &&
+            const {
+              'permission',
+              'storage',
+              'archive',
+            }.contains(state['error'])) {
+          throw '$label · $reason';
+        }
+        requireRelay('$received/${pages.length} 页 · $reason', label);
+        await relay(
+          run,
+          state,
+          pages,
+          ep,
+          label,
+          (n) => progress = (done + n / pages.length) / wanted.length,
+        );
+      } else if (state['state'] != 'done') {
+        throw '$label · 服务器状态异常，请查看服务器任务';
+      }
+      await checkpoint(key, ep);
     }
     if (!server.bridge && !server.davOnly) {
       try {
@@ -466,27 +570,6 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           message: 'WebDAV 已写入，请在 Komga 手动扫描',
         );
       }
-    }
-    while (pending.isNotEmpty) {
-      check(run);
-      final key = pending.keys.first;
-      final job = pending[key]!;
-      var state = await Nas.call('/status/$key');
-      check(run);
-      if (state['state'] == 'gone') state = await Nas.call('/begin', job.meta);
-      check(run);
-      if (state['state'] == 'queued') {
-        final n = (state['received'] as List).length;
-        progress = (done + n / job.pages.length) / wanted.length;
-        update('服务器下载 · ${job.label} · $n/${job.pages.length} 页');
-        await Future.delayed(const Duration(milliseconds: 1100));
-        continue;
-      }
-      if (state['state'] != 'done') {
-        await relay(run, state, job.pages, job.meta['ep'], job.label);
-      }
-      pending.remove(key);
-      await checkpoint(key, job.meta['ep']);
     }
   }
 }

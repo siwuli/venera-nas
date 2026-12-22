@@ -1,4 +1,5 @@
 import 'package:venera/network/nas.dart';
+import 'bridge_jobs_page.dart';
 import 'package:flutter/material.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
@@ -23,6 +24,7 @@ class _DownloadingPageState extends State<DownloadingPage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    firstTask?.removeListener(update);
     firstTask = LocalManager().downloadingTasks.firstOrNull;
     firstTask?.addListener(update);
   }
@@ -30,12 +32,14 @@ class _DownloadingPageState extends State<DownloadingPage> {
   @override
   void initState() {
     LocalManager().addListener(update);
+    Nas.changed.addListener(update);
     super.initState();
   }
 
   @override
   void dispose() {
     LocalManager().removeListener(update);
+    Nas.changed.removeListener(update);
     firstTask?.removeListener(update);
     super.dispose();
   }
@@ -56,6 +60,16 @@ class _DownloadingPageState extends State<DownloadingPage> {
   Widget build(BuildContext context) {
     return PopUpWidgetScaffold(
       title: "下载队列",
+      tailing: [
+        if (Nas.current?.bridge == true)
+          TextButton.icon(
+            onPressed: () => Navigator.of(
+              context,
+            ).push(MaterialPageRoute(builder: (_) => const BridgeJobsPage())),
+            icon: const Icon(Icons.dns_outlined, size: 18),
+            label: const Text('服务器任务'),
+          ),
+      ],
       body: LocalManager().downloadingTasks.isEmpty
           ? ListenableBuilder(
               listenable: Nas.changed,
@@ -69,7 +83,7 @@ class _DownloadingPageState extends State<DownloadingPage> {
                     color: Theme.of(context).colorScheme.primary,
                   ),
                   const SizedBox(height: 12),
-                  const Center(child: Text('当前没有下载任务')),
+                  const Center(child: Text('本机队列为空')),
                   const SizedBox(height: 24),
                   if (Nas.recent.isNotEmpty) ...[
                     const Text('最近入库'),
@@ -140,8 +154,12 @@ class _DownloadingPageState extends State<DownloadingPage> {
         children: [
           if (first?.isPaused == true && first?.isError != true)
             Text("Paused".tl, style: ts.s18.bold)
+          else if (first is NasTask && first.relayReason != null)
+            Text('等待确认', style: ts.s18.bold)
           else if (first?.isError == true)
             Text("Error".tl, style: ts.s18.bold)
+          else if (first is NasTask && first.serverRunning)
+            Text('服务器下载中', style: ts.s18.bold)
           else
             Text(
               speed == 0 ? "正在处理" : "${bytesToReadableString(speed)}/s",
@@ -154,7 +172,7 @@ class _DownloadingPageState extends State<DownloadingPage> {
                 children: [
                   const Icon(Icons.play_arrow, size: 18),
                   const SizedBox(width: 4),
-                  Text("Start".tl),
+                  Text(first?.isError == true ? "重试" : "Start".tl),
                 ],
               ),
               onPressed: () {
@@ -221,14 +239,16 @@ class _DownloadTaskTileState extends State<_DownloadTaskTile> {
 
   @override
   Widget build(BuildContext context) {
+    final nas = task is NasTask ? task as NasTask : null;
+    final first = LocalManager().downloadingTasks.firstOrNull == task;
     return Container(
-      height: 136,
+      constraints: const BoxConstraints(minHeight: 136),
       padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
       child: Row(
         children: [
           Container(
             width: 82,
-            height: double.infinity,
+            height: 120,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(8),
               color: context.colorScheme.primaryContainer,
@@ -278,9 +298,82 @@ class _DownloadTaskTileState extends State<_DownloadTaskTile> {
                     ),
                   ],
                 ),
-                const Spacer(),
-                if (!widget.task.isPaused || widget.task.isError)
-                  Text(widget.task.message, style: ts.s12, maxLines: 2),
+                const SizedBox(height: 10),
+                if (!task.isPaused || task.isError || nas != null && first)
+                  Text(
+                    task.message,
+                    style: ts.s12.copyWith(
+                      color: task.isError ? context.colorScheme.error : null,
+                    ),
+                  ),
+                if (nas != null && first && nas.isError)
+                  Wrap(
+                    children: [
+                      if (nas.relayReason != null)
+                        TextButton.icon(
+                          onPressed: () async {
+                            final allow = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('允许本章使用手机流量？'),
+                                content: const Text(
+                                  '手机会下载缺少的图片，再上传到接收服务。建议使用 Wi-Fi。本次选择只对这一章生效。',
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(ctx, false),
+                                    child: const Text('保持暂停'),
+                                  ),
+                                  FilledButton(
+                                    onPressed: () => Navigator.pop(ctx, true),
+                                    child: const Text('允许本章中转'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (allow == true &&
+                                mounted &&
+                                LocalManager().downloadingTasks.firstOrNull ==
+                                    nas) {
+                              nas.approveRelay();
+                            }
+                          },
+                          icon: const Icon(Icons.phone_android, size: 16),
+                          label: const Text('手机中转本章'),
+                        ),
+                      if (nas.canRefresh)
+                        TextButton(
+                          onPressed: () async {
+                            final confirmed = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('重新申请图片？'),
+                                content: const Text(
+                                  '只有图片地址过期时才需要此操作。图源可能再次扣除整章额度。',
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(ctx, false),
+                                    child: const Text('取消'),
+                                  ),
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(ctx, true),
+                                    child: const Text('重新申请'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirmed == true &&
+                                mounted &&
+                                LocalManager().downloadingTasks.firstOrNull ==
+                                    nas) {
+                              nas.refreshChapter();
+                            }
+                          },
+                          child: const Text('重新申请图片'),
+                        ),
+                    ],
+                  ),
                 const SizedBox(height: 4),
                 LinearProgressIndicator(value: widget.task.progress),
                 const SizedBox(height: 8),

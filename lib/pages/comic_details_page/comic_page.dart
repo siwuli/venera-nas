@@ -1,4 +1,5 @@
 import 'package:venera/network/nas.dart';
+import 'chapter_selection.dart';
 import 'package:venera/network/nas_library.dart';
 import 'package:venera/network/library_models.dart';
 import 'dart:async';
@@ -1175,7 +1176,7 @@ class _ActionButton extends StatelessWidget {
   }
 }
 
-class _SelectDownloadChapter extends StatefulWidget {
+class _SelectDownloadChapter extends StatelessWidget {
   const _SelectDownloadChapter(this.eps, this.finishSelect, this.downloadedEps);
 
   final List<String> eps;
@@ -1183,92 +1184,20 @@ class _SelectDownloadChapter extends StatefulWidget {
   final List<int> downloadedEps;
 
   @override
-  State<_SelectDownloadChapter> createState() => _SelectDownloadChapterState();
-}
-
-class _SelectDownloadChapterState extends State<_SelectDownloadChapter> {
-  List<int> selected = [];
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: Appbar(
-        title: Text(Nas.downloadLabel),
-        backgroundColor: context.colorScheme.surfaceContainerLow,
-      ),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: ListView.builder(
-              padding: EdgeInsets.zero,
-              itemCount: widget.eps.length,
-              itemBuilder: (context, i) {
-                return CheckboxListTile(
-                  title: Text(widget.eps[i]),
-                  value:
-                      selected.contains(i) || widget.downloadedEps.contains(i),
-                  onChanged: widget.downloadedEps.contains(i)
-                      ? null
-                      : (v) {
-                          setState(() {
-                            if (selected.contains(i)) {
-                              selected.remove(i);
-                            } else {
-                              selected.add(i);
-                            }
-                          });
-                        },
-                );
-              },
-            ),
-          ),
-          Container(
-            height: 50,
-            decoration: BoxDecoration(
-              border: Border(
-                top: BorderSide(color: context.colorScheme.outlineVariant),
-              ),
-            ),
-            child: Row(
-              children: [
-                const SizedBox(width: 16),
-                Expanded(
-                  child: TextButton(
-                    onPressed: () {
-                      var res = <int>[];
-                      for (int i = 0; i < widget.eps.length; i++) {
-                        if (!widget.downloadedEps.contains(i)) {
-                          res.add(i);
-                        }
-                      }
-                      widget.finishSelect(res);
-                      context.pop();
-                    },
-                    child: Text("Download All".tl),
-                  ),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: FilledButton(
-                    onPressed: selected.isEmpty
-                        ? null
-                        : () {
-                            widget.finishSelect(selected);
-                            context.pop();
-                          },
-                    child: Text("Download Selected".tl),
-                  ),
-                ),
-                const SizedBox(width: 16),
-              ],
-            ),
-          ),
-          SizedBox(height: MediaQuery.of(context).padding.bottom),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Scaffold(
+    appBar: Appbar(
+      title: Text(Nas.downloadLabel),
+      backgroundColor: context.colorScheme.surfaceContainerLow,
+    ),
+    body: ChapterSelection(
+      titles: eps,
+      downloaded: downloadedEps.toSet(),
+      onConfirm: (chapters) {
+        finishSelect(chapters);
+        context.pop();
+      },
+    ),
+  );
 }
 
 class _ComicPageLoadingPlaceHolder extends StatelessWidget {

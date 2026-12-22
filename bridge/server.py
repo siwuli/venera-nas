@@ -1,6 +1,7 @@
 """Venera -> Komga. Python 3.12, python3-requests. The work directory is private."""
 
 import base64, hashlib, hmac, http.client, ipaddress, json, os, re, shutil, socket, ssl
+import errno
 import threading, time, zipfile, queue, logging, secrets, requests
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +27,8 @@ MAX = 48 * 1024**2
 lock = threading.RLock()
 jobs = queue.Queue()
 scans = {}
+snapshots = {}
+snapshot_lock = threading.Lock()
 tls = ssl.create_default_context()
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -218,18 +221,31 @@ def save_cover(d, series_dir):
 
 def save_page(d, i, b):
     kind(b)
-    require(shutil.disk_usage(STAGE).free > 2 * 1024**3)
+    if shutil.disk_usage(STAGE).free <= 2 * 1024**3:
+        raise OSError(errno.ENOSPC, "stage")
     write(d / f"{i:05d}.page", b)
+
+
+class TransferError(ValueError):
+    pass
+
+
+def direct_headers(item):
+    headers = {}
+    for k, v in item["headers"].items():
+        name = k.lower()
+        if name not in ("referer", "user-agent", "origin", "accept", "accept-language", "x-image-ticket"):
+            continue
+        require(isinstance(v, str) and len(v) < 4096 and "\r" not in v and "\n" not in v)
+        if name == "x-image-ticket":
+            require(urlsplit(item["url"]).scheme == "https" and v and v.isascii())
+        headers[name] = v
+    return headers
 
 
 def fetch(item):
     url = item["url"]
-    headers = {
-        k: v
-        for k, v in item["headers"].items()
-        if k.lower() in ("referer", "user-agent", "origin", "accept", "accept-language")
-        and len(v) < 4096
-    }
+    headers = direct_headers(item)
     for _ in range(4):
         u = urlsplit(url)
         require(
@@ -277,13 +293,21 @@ def fetch(item):
                     headers = {
                         k: v
                         for k, v in headers.items()
-                        if k.lower() not in ("origin", "referer")
+                        if k.lower() not in ("origin", "referer", "x-image-ticket")
                     }
                 url = redirect
                 continue
-            require(r.status == 200 and (r.length is None or r.length <= MAX))
+            if r.status != 200:
+                raise TransferError(f"http_{r.status}")
+            if r.length is not None and r.length > MAX:
+                raise TransferError("size")
             data = r.read(MAX + 1)
-            kind(data)
+            if len(data) > MAX:
+                raise TransferError("size")
+            try:
+                kind(data)
+            except ValueError:
+                raise TransferError("image") from None
             return data
         finally:
             conn.close()
@@ -537,6 +561,56 @@ def finish(d, m):
         tmp.unlink(missing_ok=True)
 
 
+# Only publish a fixed set of metadata. Neither URLs nor exception strings
+# (which can include credentials) belong in progress replies or logs.
+def report(d, m, phase, **fields):
+    row = snapshots.get(d.name)
+    if row is None or phase in ("queued", "relay", "restored"):
+        pages = list(d.glob("*.page"))
+        row = dict(title=m["title"][:160], chapter=m["chapter"][:100], number=m["number"],
+                   count=m["count"], saved=len(pages), size=sum(p.stat().st_size for p in pages))
+    row = dict(row, phase=phase, updated=int(time.time()), **fields)
+    with snapshot_lock:
+        snapshots[d.name] = row
+        if phase == "done":
+            completed = [k for k, v in snapshots.items() if v["phase"] == "done"]
+            if len(completed) > 20:
+                del snapshots[min(completed, key=lambda k: snapshots[k]["updated"])]
+
+
+def forget(d):
+    with snapshot_lock:
+        snapshots.pop(d.name, None)
+
+
+def failure_code(error, packing=False):
+    if isinstance(error, TransferError):
+        return error.args[0]
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, socket.gaierror):
+        return "dns"
+    if isinstance(error, ssl.SSLError):
+        return "tls"
+    if isinstance(error, PermissionError):
+        return "permission"
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "storage"
+    if packing:
+        return "archive"
+    return "invalid" if isinstance(error, ValueError) else "network"
+
+
+def record_failure(d, m, error, page):
+    code = failure_code(error, page == 0)
+    report(d, m, "failed", error=code, page=page)
+    logging.info("Transfer failed %s page %d %s", d.name[:10], page, code)
+    try:
+        write(d / "failure", json.dumps(dict(error=code, page=page)).encode())
+    except OSError:
+        pass
+
+
 def enqueue(d, items):
     job = {"nonce": secrets.token_hex(8), "items": items}
     write(d / "job", json.dumps(job).encode())
@@ -559,12 +633,27 @@ def read_job(path):
 
 
 def restore_jobs():
+    for path in STAGE.glob("*/meta"):
+        d = path.parent
+        if not re.fullmatch("[0-9a-f]{64}", d.name):
+            continue
+        try:
+            meta = json.loads(path.read_bytes())
+            report(d, meta, "restored")
+            report(d, meta, "paused")
+            if (d / "failure").exists():
+                reason = json.loads((d / "failure").read_bytes())
+                report(d, meta, "failed", error=reason["error"], page=reason["page"])
+        except (OSError, ValueError, KeyError, TypeError):
+            logging.warning("Cannot read transfer metadata %s", d.name[:10])
     for path in STAGE.glob("*/job"):
         if not re.fullmatch("[0-9a-f]{64}", path.parent.name):
             continue
         try:
             job = read_job(path)
             if job is not None:
+                if path.parent.name in snapshots:
+                    report(path.parent, json.loads((path.parent / "meta").read_bytes()), "queued")
                 jobs.put((path.parent, job["nonce"]))
         except OSError as error:
             logging.warning("Cannot restore job %s: %s", path.parent.name[:10], type(error).__name__)
@@ -577,39 +666,52 @@ def is_current_job(path, nonce):
 
 def worker():
     while True:
-        d, nonce = jobs.get()
-        p = d / "job"
+        process_job(*jobs.get())
+
+
+def process_job(d, nonce):
+    p = d / "job"
+    page = 0
+    m = None
+    try:
+        with lock:
+            job = read_job(p)
+            if job is None or job["nonce"] != nonce:
+                return
+            m = json.loads((d / "meta").read_bytes())
+        for i, item in enumerate(job["items"]):
+            if (d / f"{i:05d}.page").exists():
+                continue
+            with lock:
+                if not is_current_job(p, nonce):
+                    break
+                page = i + 1
+                report(d, m, "downloading", page=page)
+            data = fetch(item)
+            with lock:
+                if not is_current_job(p, nonce):
+                    break
+                save_page(d, i, data)
+                row = snapshots[d.name]
+                report(d, m, "downloading", saved=row["saved"] + 1, size=row["size"] + len(data))
+        else:
+            with lock:
+                if is_current_job(p, nonce):
+                    page = 0
+                    report(d, m, "packing", page=0)
+                    finish(d, m)
+                    report(d, m, "done", saved=m["count"])
+    except Exception as e:
         try:
             with lock:
-                job = read_job(p)
-                if job is None or job["nonce"] != nonce:
-                    continue
-                m = json.loads((d / "meta").read_bytes())
-            for i, item in enumerate(job["items"]):
-                if (d / f"{i:05d}.page").exists():
-                    continue
-                with lock:
-                    if not is_current_job(p, nonce):
-                        break
-                data = fetch(item)
-                with lock:
-                    if not is_current_job(p, nonce):
-                        break
-                    save_page(d, i, data)
-            else:
-                with lock:
-                    if is_current_job(p, nonce):
-                        finish(d, m)
-        except Exception as e:
-            try:
-                with lock:
-                    if is_current_job(p, nonce):
-                        p.unlink(missing_ok=True)
-            except OSError as error:
-                logging.warning("Unable to pause %s: %s", d.name[:10], type(error).__name__)
-            logging.info("Switch to relay %s %s", d.name[:10], type(e).__name__)
-        finally:
-            jobs.task_done()
+                if is_current_job(p, nonce):
+                    p.unlink(missing_ok=True)
+                    if m is not None:
+                        record_failure(d, m, e, page)
+        except OSError as error:
+            logging.warning("Unable to pause %s: %s", d.name[:10], type(error).__name__)
+    finally:
+        jobs.task_done()
 
 
 def status(d):
@@ -617,6 +719,7 @@ def status(d):
         state="queued" if (d / "job").exists() else "relay",
         received=sorted(int(p.stem) for p in d.glob("*.page")),
         key=d.name,
+        **snapshots.get(d.name, {}),
     )
 
 
@@ -629,6 +732,9 @@ def route(path, b):
             "serverId": SERVER_ID,
             "jmIndex": True,
             "chapterStatus": 1,
+            "transferStatus": 1,
+            "direct": bool(C.get("direct", True)),
+            "ticketHeaders": ["x-image-ticket"],
             "roots": {
                 k: v["name"]
                 for k, v in C["roots"].items()
@@ -769,6 +875,14 @@ def route(path, b):
             )
             require(res.status_code in (200, 204))
         return {"state": "saved"}
+    if path == "/status/tasks":
+        # Allow the phone to see the packing phase even while finish() is
+        # holding the transfer lock. Published rows are never mutated.
+        with snapshot_lock:
+            snapshot = list(snapshots.values())
+        rows = sorted(snapshot, key=lambda r: (
+            r["phase"] not in ("downloading", "packing", "queued"), -r["updated"]))
+        return {"tasks": rows[:100], "total": len(rows)}
     if path == "/status/chapters":
         return chapter_status(json.loads(b))
     if path == "/begin":
@@ -780,6 +894,7 @@ def route(path, b):
         if out.exists():
             require(out.is_file() and not out.is_symlink())
             if (STAGE / key).is_dir():
+                forget(STAGE / key)
                 shutil.rmtree(STAGE / key, ignore_errors=True)
             return dict(state="done", key=key)
         # Validate the entire replacement before touching resumable pages.
@@ -791,6 +906,7 @@ def route(path, b):
                 isinstance(item, dict) and isinstance(item.get("url"), str)
                 and isinstance(item.get("headers"), dict) for item in items
             ))
+            items = [dict(url=x["url"], headers=direct_headers(x)) for x in items]
         if cover is not None:
             require(isinstance(cover, str) and len(cover) <= 8 * 1024**2)
             cover = base64.b64decode(cover, validate=True)
@@ -799,14 +915,19 @@ def route(path, b):
         d.mkdir(exist_ok=True, mode=0o700)
         if (d / "meta").exists():
             old = json.loads((d / "meta").read_bytes())
+            if (d / "job").exists():
+                return status(d)
             if old["count"] != m["count"] or old.get("layout") != m.get("layout"):
                 shutil.rmtree(d)
                 d.mkdir(mode=0o700)
         write(d / "meta", json.dumps(m).encode())
         if cover is not None:
             write(d / "cover", cover)
-        if items and not (d / "job").exists():
-            enqueue(d, items)
+        if not (d / "job").exists():
+            (d / "failure").unlink(missing_ok=True)
+            if items:
+                enqueue(d, items)
+            report(d, m, "queued" if items else "relay")
         return status(d)
     match = re.fullmatch(
         r"/(status|page|finish|pause|cancel)/([0-9a-f]{64})(?:/(\d{1,5}))?", path
@@ -823,14 +944,38 @@ def route(path, b):
         (d / "job").unlink(missing_ok=True)
         if action == "cancel":
             shutil.rmtree(d)
+            forget(d)
+        else:
+            report(d, json.loads((d / "meta").read_bytes()), "paused")
         return {"state": "stopped"}
     m = json.loads((d / "meta").read_bytes())
     require(not (d / "job").exists())
     if action == "page":
         require(0 <= int(index) < m["count"])
-        save_page(d, int(index), b)
+        row = snapshots.get(key)
+        page_path = d / f"{int(index):05d}.page"
+        previous = page_path.stat().st_size if page_path.exists() else 0
+        try:
+            save_page(d, int(index), b)
+        except Exception as error:
+            record_failure(d, m, error, int(index) + 1)
+            raise
+        if row and row["phase"] == "relay":
+            with snapshot_lock:
+                snapshots[key] = dict(row, page=int(index) + 1,
+                                      saved=row["saved"] + int(not previous),
+                                      size=row["size"] + len(b) - previous,
+                                      updated=int(time.time()))
+        else:
+            report(d, m, "relay", page=int(index)+1)
         return {"state": "saved"}
-    finish(d, m)
+    try:
+        report(d, m, "packing", page=0)
+        finish(d, m)
+    except Exception as error:
+        record_failure(d, m, error, 0)
+        raise
+    report(d, m, "done", saved=m["count"])
     return {"state": "done"}
 
 
@@ -851,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
             require(0 <= n <= (MAX if self.path.startswith("/page/") else 8 * 1024**2))
             body = self.rfile.read(n)
             require(len(body) == n)
-            if self.path.startswith("/library/"):
+            if self.path.startswith("/library/") or self.path == "/status/tasks":
                 data = route(self.path, body)
             else:
                 with lock:
@@ -918,6 +1063,7 @@ def cleanup():
                     and not (d / "job").exists()
                 ):
                     shutil.rmtree(d, ignore_errors=True)
+                    forget(d)
         time.sleep(3600)
 
 

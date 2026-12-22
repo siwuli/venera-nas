@@ -12,6 +12,14 @@ class LibraryConnection {
   final Map<String, String> data;
   bool indexed = false;
   bool chapterStatus = false;
+  bool transferStatus = false;
+  bool serverDirect = true;
+  bool imageTicket = false;
+  String get policy => switch (this['policy']) {
+    'server' => 'server',
+    'auto' => 'auto',
+    _ => 'ask',
+  };
   void Function()? onIdentityResolved;
   String get identity => this['serverId'];
 
@@ -192,6 +200,11 @@ class LibraryConnection {
       if (id is String && id.isNotEmpty) data['serverId'] = 'bridge:$id';
       indexed = reply['jmIndex'] == true;
       chapterStatus = reply['chapterStatus'] == 1;
+      transferStatus = reply['transferStatus'] == 1;
+      serverDirect = reply['direct'] != false;
+      imageTicket =
+          reply['ticketHeaders'] is List &&
+          (reply['ticketHeaders'] as List).contains('x-image-ticket');
       if (identity.isNotEmpty) onIdentityResolved?.call();
       return Map<String, String>.from(reply['roots']);
     }

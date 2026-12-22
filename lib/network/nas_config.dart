@@ -24,6 +24,7 @@ class _ServerPageState extends State<ServerPage> {
   String mode = Nas.current?.bridge == true
       ? 'bridge'
       : Nas.current?['mode'] ?? 'komga';
+  String policy = Nas.current?.policy ?? 'ask';
   bool get bridge => mode == 'bridge';
   bool get davOnly => mode == 'webdav';
   bool upload = Nas.current?.hasDav ?? false;
@@ -44,6 +45,7 @@ class _ServerPageState extends State<ServerPage> {
 
   LibraryConnection candidate() => LibraryConnection({
     'mode': mode,
+    if (bridge) 'policy': policy,
     'plain': plain ? 'yes' : 'no',
     for (final k in [
       'name',
@@ -129,7 +131,11 @@ class _ServerPageState extends State<ServerPage> {
         setState(() {
           roots = libs;
           ok = true;
-          message = '连接成功 · ${libs.length} 个漫画库';
+          message = bridge && !server.serverDirect
+              ? '服务器已关闭直下'
+              : bridge && !server.transferStatus
+              ? '连接成功 · 旧版接收服务，建议升级以查看详细进度'
+              : '连接成功 · ${libs.length} 个漫画库';
         });
       }
     } catch (e) {
@@ -212,6 +218,31 @@ class _ServerPageState extends State<ServerPage> {
                       : '使用已有 Komga 账号浏览、阅读和同步进度。图源下载默认保存在手机上。',
                   style: TextStyle(color: scheme.onSurfaceVariant),
                 ),
+                if (bridge) ...[
+                  const SizedBox(height: 16),
+                  DropdownButtonFormField<String>(
+                    initialValue: policy,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: '正文下载方式'),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'ask',
+                        child: Text('优先服务器，手机中转前询问'),
+                      ),
+                      DropdownMenuItem(value: 'server', child: Text('仅服务器下载')),
+                      DropdownMenuItem(value: 'auto', child: Text('允许自动手机中转')),
+                    ],
+                    onChanged: busy
+                        ? null
+                        : (v) => setState(() => policy = v ?? 'ask'),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(switch (policy) {
+                    'auto' => '直下失败时手机会下载并上传图片，可能消耗大量流量。',
+                    'server' => '无法直下就暂停。手机仍会加载图源信息、票据和封面。',
+                    _ => '需要手机传图时暂停，在下载队列确认后才会中转该章。',
+                  }, style: Theme.of(context).textTheme.bodySmall),
+                ],
                 if (!davOnly)
                   input(
                     'url',

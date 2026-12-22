@@ -1,5 +1,6 @@
 import 'cbz_stream.dart';
 import 'chapter_preflight.dart';
+import 'bridge_transfer.dart';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_qjs/flutter_qjs.dart' show JSInvokable;
