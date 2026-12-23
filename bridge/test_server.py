@@ -57,6 +57,7 @@ class FakeSession(Managed):
     def post(self, url, **kwargs):
         return self._call("POST", url, **kwargs)
 
+
     def patch(self, url, **kwargs):
         return self._call("PATCH", url, **kwargs)
 
@@ -838,6 +839,48 @@ class TestBridge(unittest.TestCase):
                 {"timeout": 12, "allow_redirects": False},
             ),
         )
+
+    def test_original_download(self):
+        folder = self.root / "Series"
+        folder.mkdir()
+        book = folder / "第1话.cbz"
+        data = b"PK" + bytes(range(256)) * 3000
+        book.write_bytes(data)
+        def fetch(span=None, tag=None, auth=None, path="Books/Series/第1话.cbz"):
+            h = RecordingHandler(auth or self.b.TOKEN, "/library/storage/file",
+                                 json.dumps({"path": path}).encode())
+            if span:
+                h.headers["Range"] = span
+            if tag:
+                h.headers["If-Range"] = tag
+            self.b.Handler.do_POST(h)
+            return dict(h.sent), h.wfile.getvalue()
+
+        meta, full = fetch()
+        self.assertEqual(meta["status"], 200)
+        self.assertEqual(full, data)
+        meta2, part = fetch("bytes=106-", meta["ETag"])
+        self.assertEqual(meta2["status"], 206)
+        self.assertEqual(part, data[106:])
+        self.assertEqual(fetch("bytes=3-8")[1], data[3:9])
+        self.assertEqual(fetch("bytes=106-", '"old"')[1], data)
+        self.assertEqual(fetch("bytes=9999999-")[0]["status"], 416)
+        self.assertEqual(fetch(auth="wrong")[0]["error"], 401)
+        self.assertEqual(fetch(path="Books/../Series/x.cbz")[0]["error"], 404)
+        self.assertEqual(fetch(path="Unknown/Series/a.cbz")[0]["error"], 404)
+        (folder / "cover.jpg").write_bytes(self.image)
+        self.assertEqual(self.b.route("/library/storage/cover", b'{"path":"Books/Series"}'),
+                         (self.image, "image/png"))
+        (folder / ".hidden.cbz").write_bytes(data)
+        for file in ("cover.jpg", ".hidden.cbz"):
+            self.assertEqual(fetch(path="Books/Series/" + file)[0]["error"], 404)
+        self.assertEqual(self.b.route("/library/storage/list", b'{"path":"Books/Series"}'),
+                         [dict(name=book.name, directory=False, sizeBytes=len(data))])
+        try:
+            (folder / "link.cbz").symlink_to(book)
+        except OSError:
+            return
+        self.assertEqual(fetch(path="Books/Series/link.cbz")[0]["error"], 404)
 
     def test_library_images(self):
         session = self.use_session(

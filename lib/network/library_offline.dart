@@ -119,12 +119,28 @@ class OfflineChapter {
     await stage.rename(dest.path);
   }
 
-  Future<String> cover(LibraryConnection server, String seriesId) async {
+  Future<String> cover(
+    LibraryConnection server,
+    String seriesId, {
+    ({String ext, List<int> bytes})? original,
+    bool storage = false,
+  }) async {
+    for (final ext in ['jpg', 'png', 'webp', 'jpeg', 'gif', 'avif', 'bmp']) {
+      final file = File(p.join(base.path, 'cover.$ext'));
+      if (!await FileSystemEntity.isLink(file.path) &&
+          await file.exists() &&
+          await file.length() > 0) {
+        return p.basename(file.path);
+      }
+    }
     File? first;
     try {
-      final bytes = await server
-          .seriesThumbnail(seriesId)
-          .timeout(const Duration(seconds: 8));
+      if (storage && !server.bridge) throw '使用原文件封面';
+      final bytes =
+          await (storage
+                  ? server.storageCover(seriesId.substring('files:'.length))
+                  : server.seriesThumbnail(seriesId))
+              .timeout(const Duration(seconds: 8));
       final type = detectFileType(bytes);
       if (type.mime.startsWith('image/') &&
           RegExp(r'^\.[a-zA-Z0-9]+$').hasMatch(type.ext)) {
@@ -136,6 +152,13 @@ class OfflineChapter {
       }
     } catch (_) {
       // Thumbnail permission and page permission may differ.
+    }
+    if (original != null) {
+      final name = 'cover${original.ext}';
+      final output = File(p.join(base.path, name));
+      if (await FileSystemEntity.isLink(output.path)) throw '封面路径无效';
+      await output.writeAsBytes(original.bytes, flush: true);
+      return name;
     }
     first = (await _files(
       dest,

@@ -3,6 +3,8 @@ import 'chapter_preflight.dart';
 import 'source_failure.dart';
 import 'bridge_transfer.dart';
 import 'library_offline.dart';
+import 'library_models.dart';
+import 'original_archive.dart';
 import 'offline_layout.dart';
 import 'nas_paths.dart';
 import 'dart:convert';
@@ -127,45 +129,84 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
     this.comicTitle,
   });
 
+  Future<void>? _cancellation;
+  Future<void> _worker = Future.value();
+  final _writes = <Future<void>>{};
+
+  Future<void> _writePage(File file, List<int> bytes) async {
+    final write = file.writeAsBytes(bytes).then<void>((_) {});
+    _writes.add(write);
+    try {
+      await write;
+    } finally {
+      _writes.remove(write);
+    }
+  }
+
   @override
   void cancel() {
+    cancelAndWait().catchError((Object error) {
+      _setError('清理失败，请重试 · $error');
+    });
+  }
+
+  Future<void> cancelAndWait() =>
+      _cancellation ??= _discard().catchError((Object error) {
+        _cancellation = null;
+        throw error;
+      });
+
+  Future<void> _discard() async {
+    final wasRunning = !isPaused;
     pause();
-    LocalManager().removeTask(this);
-    var local = LocalManager().find(id, comicType);
-    if (_archives && _images != null) {
-      for (final ep in _images!.keys) {
-        _stage(ep).deleteIgnoreError(recursive: true);
-      }
+    final manager = LocalManager();
+    await _worker.catchError((Object _) {});
+    for (final task in tasks.values) {
+      if (!task.isComplete) task.cancel();
     }
-    if (path != null) {
-      if (local == null) {
-        Future.sync(() async {
-          var tasks = this.tasks.values.toList();
-          for (var i = 0; i < tasks.length; i++) {
-            if (!tasks[i].isComplete) {
-              tasks[i].cancel();
-              await tasks[i].wait();
-            }
-          }
-          try {
-            await Directory(path!).delete(recursive: true);
-          } catch (e) {
-            Log.error("Download", "Failed to delete directory: $e");
-          }
-        });
-      } else if (chapters != null) {
-        for (var c in chapters!) {
-          if (local.downloadedChapters.contains(c)) continue;
-          if (_archives) continue;
-          var dir = Directory(
-            FilePath.join(path!, LocalManager.getChapterDirectoryName(c)),
+    await Future.wait(_writes.toList()).catchError((Object _) => <void>[]);
+    final local = manager.find(id, comicType);
+    if (_archives) {
+      final episodes = _images?.keys.toSet() ?? <String>{};
+      final keys = episodes.map(offlineChapterId).toSet();
+      for (final ep in episodes) {
+        await _stage(ep).deleteIgnoreError(recursive: true);
+      }
+      if (path != null) {
+        if (local == null) {
+          final coverName = (_cover ?? '').split('/').last;
+          await OfflineLayout.removeSeries(
+            path!,
+            _owner,
+            keys.toList(),
+            coverName,
+            onlySelected: true,
           );
-          if (dir.existsSync()) {
-            dir.deleteSync(recursive: true);
-          }
+        } else {
+          await OfflineLayout.discardUnpublished(
+            path!,
+            _owner,
+            keys,
+            local.downloadedChapters.map(offlineChapterId).toSet(),
+          );
+        }
+      }
+    } else if (path != null) {
+      if (local == null) {
+        await Directory(path!).deleteIgnoreError(recursive: true);
+      } else {
+        for (final chapter in chapters ?? <String>[]) {
+          if (local.downloadedChapters.contains(chapter)) continue;
+          final dir = Directory(
+            FilePath.join(path!, LocalManager.getChapterDirectoryName(chapter)),
+          );
+          if (await dir.exists()) await dir.delete(recursive: true);
         }
       }
     }
+    final first = identical(manager.downloadingTasks.firstOrNull, this);
+    manager.removeTask(this);
+    if (first && wasRunning) manager.downloadingTasks.firstOrNull?.resume();
   }
 
   @override
@@ -284,7 +325,7 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
 
   @override
   void resume() async {
-    if (_isRunning) return;
+    if (_isRunning || _cancellation != null) return;
     _isError = false;
     _message = "Resuming...";
     _isRunning = true;
@@ -293,7 +334,8 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
     if (_inFlight) return;
     _inFlight = true;
     try {
-      await _download();
+      _worker = _download();
+      await _worker;
     } catch (e) {
       if (_isRunning) _setError(e.toString());
     } finally {
@@ -412,7 +454,11 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
         prepared: true,
       );
       if (output != null) {
-        if (await chapterPacked(output)) {
+        if (await chapterPacked(
+          output,
+          pages: _images![ep]?.length,
+          cacheRoot: App.cachePath,
+        )) {
           _images!.putIfAbsent(ep, () => []);
           _index = 0;
           _chapter++;
@@ -675,7 +721,8 @@ class _ImageDownloadWrapper {
           }
           final page = task._archives ? index + 1 : index;
           var file = saveTo.joinFile("$page${fileType.ext}");
-          await file.writeAsBytes(p.imageBytes!);
+          await task._writePage(file, p.imageBytes!);
+          if (isCancelled) return;
           isComplete = true;
           for (var c in completers) {
             c.complete(this);

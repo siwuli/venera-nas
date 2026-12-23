@@ -123,7 +123,7 @@ class LocalComic with HistoryMixin implements Comic {
   @override
   int? get maxPage => null;
 
-  void read() {
+  void read({String? chapter}) {
     var history = HistoryManager().find(id, comicType);
     int? firstDownloadedChapter;
     int? firstDownloadedChapterGroup;
@@ -150,6 +150,13 @@ class LocalComic with HistoryMixin implements Comic {
             break;
           }
         }
+      }
+    }
+    if (chapter != null && chapters != null) {
+      final index = chapters!.ids.toList().indexOf(chapter);
+      if (index >= 0 && history?.ep != index + 1) {
+        firstDownloadedChapter = index + 1;
+        history = History.fromModel(model: this, ep: index + 1, page: 1);
       }
     }
     App.rootContext.to(
@@ -602,23 +609,34 @@ class LocalManager with ChangeNotifier {
     downloadingTasks.first.resume();
   }
 
-  void _removeLibraryFiles(LocalComic c) {
-    OfflineLayout.removeSeries(
+  Future<void> _stopLocalDownload(LocalComic comic) async {
+    final tasks = downloadingTasks
+        .where(
+          (task) => task.id == comic.id && task.comicType == comic.comicType,
+        )
+        .toList();
+    for (final task in tasks) {
+      if (task is LibraryDownloadTask) await task.cancelAndWait();
+      if (task is ImagesDownloadTask) await task.cancelAndWait();
+    }
+  }
+
+  Future<void> _removeLibraryFiles(LocalComic c) async {
+    await OfflineLayout.removeSeries(
       c.baseDir,
       c.id,
       c.downloadedChapters,
       c.cover,
-    ).catchError((Object e) {
-      Log.error('LocalManager', '无法清理离线文件：$e');
-    });
+    );
   }
 
-  void deleteComic(LocalComic c, [bool removeFileOnDisk = true]) {
+  Future<void> deleteComic(LocalComic c, [bool removeFileOnDisk = true]) async {
+    if (removeFileOnDisk) await _stopLocalDownload(c);
     if (removeFileOnDisk && c.isLibraryCopy) {
-      _removeLibraryFiles(c);
+      await _removeLibraryFiles(c);
     } else if (removeFileOnDisk) {
       var dir = Directory(FilePath.join(path, c.directory));
-      dir.deleteIgnoreError(recursive: true);
+      if (await dir.exists()) await dir.delete(recursive: true);
     }
     // Deleting a local comic means that it's no longer available, thus both favorite and history should be deleted.
     if (c.comicType == ComicType.local) {
@@ -665,11 +683,26 @@ class LocalManager with ChangeNotifier {
     var newDownloadedChapters = c.downloadedChapters
         .where((e) => !chapters.contains(e))
         .toList();
+    if (c.isLibraryCopy && newDownloadedChapters.isEmpty) {
+      await deleteComic(c);
+      return;
+    }
+    final removed = <String>{};
+    if (c.isLibraryCopy || c.comicType != ComicType.local) {
+      for (final chapter in chapters.toSet()) {
+        if (!c.downloadedChapters.contains(chapter)) continue;
+        final file = await c.archiveFor(c.baseDir, chapter);
+        if (file != null) {
+          await removeArchive(file);
+          removed.add(chapter);
+        }
+      }
+    }
     if (c.comicType == ComicType.local &&
         c.id.startsWith('offline-') &&
         c.chapters != null) {
       if (newDownloadedChapters.isEmpty) {
-        deleteComic(c);
+        await deleteComic(c);
         return;
       }
       final previous = c.chapters!.allChapters;
@@ -699,18 +732,9 @@ class LocalManager with ChangeNotifier {
     }
     var shouldRemovedDirs = <Directory>[];
     for (var chapter in chapters) {
-      if (c.isLibraryCopy || c.comicType != ComicType.local) {
-        if (!c.downloadedChapters.contains(chapter)) continue;
-        try {
-          final file = await c.archiveFor(c.baseDir, chapter);
-          if (file != null) {
-            await file.deleteIgnoreError();
-            continue;
-          }
-        } catch (e) {
-          Log.error('LocalManager', '无法清理离线章节：$e');
-          continue;
-        }
+      if (removed.contains(chapter) ||
+          !c.downloadedChapters.contains(chapter)) {
+        continue;
       }
       var dir = Directory(
         FilePath.join(c.baseDir, getChapterDirectoryName(chapter)),
@@ -725,15 +749,21 @@ class LocalManager with ChangeNotifier {
     notifyListeners();
   }
 
-  void batchDeleteComics(
+  Future<void> batchDeleteComics(
     List<LocalComic> comics, [
     bool removeFileOnDisk = true,
     bool removeFavoriteAndHistory = true,
-  ]) {
+  ]) async {
     if (comics.isEmpty) {
       return;
     }
 
+    if (removeFileOnDisk) {
+      for (final comic in comics) {
+        await _stopLocalDownload(comic);
+        if (comic.isLibraryCopy) await _removeLibraryFiles(comic);
+      }
+    }
     var shouldRemovedDirs = <Directory>[];
     _db.execute('BEGIN TRANSACTION;');
     try {
@@ -752,7 +782,7 @@ class LocalManager with ChangeNotifier {
     } catch (e, s) {
       Log.error("LocalManager", "Failed to batch delete comics: $e", s);
       _db.execute('ROLLBACK;');
-      return;
+      rethrow;
     }
     _db.execute('COMMIT;');
 
@@ -766,9 +796,6 @@ class LocalManager with ChangeNotifier {
     notifyListeners();
 
     if (removeFileOnDisk) {
-      for (final c in comics.where((c) => c.isLibraryCopy)) {
-        _removeLibraryFiles(c);
-      }
       _deleteDirectories(shouldRemovedDirs);
     }
   }

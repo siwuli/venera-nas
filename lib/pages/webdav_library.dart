@@ -1,27 +1,50 @@
-import 'dart:io';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:path/path.dart' as p;
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/local.dart';
+import 'package:venera/network/download.dart';
 import 'package:venera/network/library_connection.dart';
-import 'package:venera/network/dav_cbz.dart';
+import 'package:venera/network/library_offline.dart';
+import 'comic_details_page/chapter_selection.dart';
+import 'downloading_page.dart';
 
-class WebDavLibrary extends StatefulWidget {
+/// Plain storage works without a Komga server or a completed library scan.
+class StorageLibrary extends StatefulWidget {
   final LibraryConnection server;
-  const WebDavLibrary({super.key, required this.server});
+  const StorageLibrary({super.key, required this.server});
   @override
-  State<WebDavLibrary> createState() => _WebDavLibraryState();
+  State<StorageLibrary> createState() => _StorageLibraryState();
 }
 
-class _WebDavLibraryState extends State<WebDavLibrary> {
+class _StorageLibraryState extends State<StorageLibrary> {
   String folder = '';
+  String query = '';
+  Map<String, String> roots = {};
   List<({String name, bool directory})> entries = [];
   String? error;
   bool busy = false;
+  bool filtering = false;
+
+  String get series => 'files:$folder';
+  String get id => offlineSeriesId(widget.server.cacheScope, series);
+  String get label => widget.server.bridge
+      ? (roots[folder.split('/').first] ?? '')
+      : widget.server.name;
+  String get title =>
+      folder.contains('/') || (folder.isNotEmpty && !widget.server.bridge)
+      ? folder.split('/').last
+      : label;
+  String get display => [
+    if (label.isNotEmpty) label,
+    if (folder.isNotEmpty)
+      ...folder.split('/').skip(widget.server.bridge ? 1 : 0),
+  ].join(' / ');
+  String pathOf(String name) => [if (folder.isNotEmpty) folder, name].join('/');
+  void showQueue() =>
+      context.to(() => const DownloadingPage(fromLibrary: true));
+
   @override
   void initState() {
     super.initState();
@@ -34,132 +57,227 @@ class _WebDavLibraryState extends State<WebDavLibrary> {
       busy = true;
       error = null;
       folder = path;
+      query = '';
+      filtering = false;
       entries = [];
     });
     try {
-      final rows = await widget.server.davList(path);
-      entries = rows
-          .where((e) => e.directory || e.name.toLowerCase().endsWith('.cbz'))
-          .toList();
-    } catch (_) {
-      error = '无法读取目录，请检查连接和读取权限';
+      final server = widget.server;
+      if (path.isEmpty) roots = await server.libraries();
+      if (server.bridge && !server.originalFile) {
+        throw '当前接收服务不支持目录直传，请升级或点击右上角书本进入 Komga';
+      }
+      final rows = server.bridge && path.isEmpty
+          ? [for (final root in roots.keys) (name: root, directory: true)]
+          : await server.storageList(path);
+      final digits = RegExp(r'\d+');
+      String sortKey(String name) =>
+          name.replaceAllMapped(digits, (m) => m[0]!.padLeft(14, '0'));
+      entries =
+          rows
+              .where(
+                (e) => e.directory || e.name.toLowerCase().endsWith('.cbz'),
+              )
+              .toList()
+            ..sort(
+              (a, b) => a.directory == b.directory
+                  ? sortKey(a.name).compareTo(sortKey(b.name))
+                  : a.directory
+                  ? -1
+                  : 1,
+            );
+    } catch (e) {
+      error = e is String ? e : '无法读取目录，请检查连接和读取权限';
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
 
-  Future<void> _open(String path) async {
-    if (busy) return;
+  void _enqueue(List<String> paths) {
     final manager = LocalManager();
-    final key = sha256.convert(
-      utf8.encode(jsonEncode([widget.server.cacheScope, path])),
-    );
-    final prefix = 'dav-$key-';
-    for (final comic in manager.search('WebDAV')) {
-      if (comic.comicType == ComicType.local &&
-          comic.directory.startsWith(prefix) &&
-          File(p.join(comic.baseDir, comic.cover)).existsSync()) {
-        comic.read();
-        return;
-      }
+    if (manager.downloadingTasks.any(
+      (task) => task is LibraryDownloadTask && task.id == id,
+    )) {
+      context.showMessage(message: '这个目录已有下载任务，请完成后再添加');
+      showQueue();
+      return;
     }
-    setState(() => busy = true);
-    Directory? cache, dest;
-    try {
-      cache = await Directory(App.cachePath).createTemp('dav-');
-      final file = File(p.join(cache.path, 'book.cbz'));
-      await widget.server.downloadDavBook(path, file);
-      dest = await Directory(manager.path).createTemp(prefix);
-      final cover = await compute(extractDavPages, (file.path, dest.path));
-      final comic = LocalComic(
-        id: manager.findValidId(ComicType.local),
-        title: [
-          if (folder.isNotEmpty) p.posix.basename(folder),
-          p.posix.basenameWithoutExtension(path),
-        ].join(' · '),
-        subtitle: 'WebDAV',
-        tags: [],
-        comicType: ComicType.local,
-        directory: p.basename(dest.path),
-        chapters: null,
-        downloadedChapters: [],
-        cover: cover,
-        createdAt: DateTime.now(),
+    manager.addTask(
+      LibraryDownloadTask(
+        widget.server.cacheScope,
+        series,
+        title,
+        widget.server.bridge ? '服务器目录' : 'WebDAV',
+        paths,
+        storageFolder: folder,
+      ),
+    );
+    showQueue();
+  }
+
+  Future<void> _select(List<String> names, Set<String> saved) async {
+    final locked = <int>{
+      for (final (i, name) in names.indexed)
+        if (saved.contains(offlineChapterId(pathOf(name)))) i,
+    };
+    final indices = await Navigator.of(context).push<List<int>>(
+      MaterialPageRoute(
+        builder: (c) => Scaffold(
+          appBar: AppBar(title: const Text('下载原文件到手机')),
+          body: ChapterSelection(
+            titles: names,
+            downloaded: locked,
+            labels: {for (final i in locked) i: '手机已下载'},
+            destination: '手机本地 / $display',
+            onConfirm: (selected) => Navigator.of(c).pop(selected),
+          ),
+        ),
+      ),
+    );
+    if (!mounted || indices == null || indices.isEmpty) return;
+    _enqueue([for (final i in indices) pathOf(names[i])]);
+  }
+
+  void _open(String path, LocalComic? comic) {
+    final key = offlineChapterId(path);
+    if (comic?.downloadedChapters.contains(key) == true) {
+      comic!.read(chapter: key);
+      return;
+    }
+    if (widget.server.davOnly) {
+      final hash = sha256.convert(
+        utf8.encode(jsonEncode([widget.server.cacheScope, path])),
       );
-      await manager.add(comic);
-      dest = null;
-      if (mounted) comic.read();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e is String ? e : '保存失败，请检查 CBZ 文件和手机可用空间')),
-        );
-      }
-    } finally {
-      for (final dir in [cache, dest].nonNulls) {
-        try {
-          await dir.delete(recursive: true);
-        } on FileSystemException {
-          /* Best effort. */
+      for (final old in LocalManager().search('WebDAV')) {
+        if (old.directory.startsWith('dav-$hash-') &&
+            old.coverFile.existsSync()) {
+          old.read();
+          return;
         }
       }
-      if (mounted) setState(() => busy = false);
     }
+    _enqueue([path]);
   }
 
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      Row(
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: LocalManager(),
+    builder: (context, _) {
+      final comic = LocalManager().find(id, ComicType.local);
+      final saved = comic?.downloadedChapters.toSet() ?? <String>{};
+      final items = entries
+          .where((e) => e.name.toLowerCase().contains(query))
+          .toList();
+      final files = [
+        for (final e in items)
+          if (!e.directory) e.name,
+      ];
+      return Column(
         children: [
-          IconButton(
-            tooltip: '上一级',
-            onPressed: busy || folder.isEmpty
-                ? null
-                : () {
-                    final parts = folder.split('/')..removeLast();
-                    _list(parts.join('/'));
-                  },
-            icon: const Icon(Icons.arrow_upward),
+          Row(
+            children: [
+              IconButton(
+                tooltip: '上一级',
+                onPressed: busy || folder.isEmpty
+                    ? null
+                    : () {
+                        final parts = folder.split('/')..removeLast();
+                        _list(parts.join('/'));
+                      },
+                icon: const Icon(Icons.arrow_upward),
+              ),
+              Expanded(
+                child: Text(
+                  folder.isEmpty
+                      ? (widget.server.bridge ? '服务器目录' : 'WebDAV 根目录')
+                      : display,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (files.isNotEmpty)
+                TextButton(
+                  onPressed: () => _select(files, saved),
+                  child: const Text('多选下载'),
+                ),
+              IconButton(
+                tooltip: '筛选当前目录',
+                onPressed: busy
+                    ? null
+                    : () => setState(() {
+                        filtering = !filtering;
+                        query = '';
+                      }),
+                icon: Icon(filtering ? Icons.close : Icons.search),
+              ),
+              IconButton(
+                tooltip: '刷新',
+                onPressed: busy ? null : () => _list(folder),
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
           ),
-          Expanded(
-            child: Text(
-              folder.isEmpty ? 'WebDAV 根目录' : folder,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
+          if (filtering)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: TextField(
+                autofocus: true,
+                decoration: const InputDecoration(hintText: '筛选当前目录'),
+                onChanged: (v) =>
+                    setState(() => query = v.trim().toLowerCase()),
+              ),
             ),
-          ),
-          IconButton(
-            tooltip: '刷新',
-            onPressed: busy ? null : () => _list(folder),
-            icon: const Icon(Icons.refresh),
+          if (busy) const LinearProgressIndicator(),
+          if (LocalManager().downloadingTasks.isNotEmpty)
+            ListTile(
+              leading: const Icon(Icons.downloading),
+              title: const Text('下载队列'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: showQueue,
+            ),
+          Expanded(
+            child: items.isEmpty
+                ? Center(
+                    child: Text(busy ? '读取中…' : error ?? '没有匹配的目录或 CBZ 文件'),
+                  )
+                : ListView.builder(
+                    key: PageStorageKey(folder),
+                    itemCount: items.length,
+                    itemBuilder: (context, i) {
+                      final e = items[i];
+                      final path = pathOf(e.name);
+                      final ready =
+                          !e.directory &&
+                          saved.contains(offlineChapterId(path));
+                      return ListTile(
+                        leading: Icon(
+                          e.directory
+                              ? Icons.folder_outlined
+                              : Icons.menu_book_outlined,
+                        ),
+                        title: Text(
+                          folder.isEmpty && widget.server.bridge
+                              ? roots[e.name] ?? e.name
+                              : e.name,
+                        ),
+                        subtitle: e.directory
+                            ? null
+                            : Text(ready ? '手机已下载 · 点击阅读' : '下载原始 CBZ 到手机'),
+                        trailing: Icon(
+                          e.directory
+                              ? Icons.chevron_right
+                              : ready
+                              ? Icons.check_circle_outline
+                              : Icons.download_outlined,
+                        ),
+                        onTap: () =>
+                            e.directory ? _list(path) : _open(path, comic),
+                      );
+                    },
+                  ),
           ),
         ],
-      ),
-      if (busy) const LinearProgressIndicator(),
-      Expanded(
-        child: entries.isEmpty
-            ? Center(child: Text(busy ? '读取中…' : error ?? '没有子目录或 CBZ 文件'))
-            : ListView.builder(
-                itemCount: entries.length,
-                itemBuilder: (context, i) {
-                  final e = entries[i];
-                  final path = [
-                    if (folder.isNotEmpty) folder,
-                    e.name,
-                  ].join('/');
-                  return ListTile(
-                    enabled: !busy,
-                    leading: Icon(
-                      e.directory ? Icons.folder_outlined : Icons.menu_book,
-                    ),
-                    title: Text(e.name),
-                    subtitle: e.directory ? null : const Text('首次打开会保存到手机'),
-                    onTap: () => e.directory ? _list(path) : _open(path),
-                  );
-                },
-              ),
-      ),
-    ],
+      );
+    },
   );
 }

@@ -66,6 +66,10 @@ class LibrarySeries {
 }
 
 class LibraryBook {
+  final String? storagePath;
+  final String revision;
+  final int sizeBytes;
+  final bool? cbz;
   final String id;
   final String name;
   final int number;
@@ -75,6 +79,10 @@ class LibraryBook {
   final String? readDate;
 
   const LibraryBook({
+    this.storagePath,
+    this.revision = '',
+    this.sizeBytes = 0,
+    this.cbz,
     required this.id,
     required this.name,
     required this.number,
@@ -96,6 +104,21 @@ class LibraryBook {
           orElse: () => '',
         );
     return LibraryBook(
+      storagePath: j['storagePath'] as String?,
+      revision: '${j['fileHash'] ?? ''}',
+      sizeBytes: _toInt(j['sizeBytes']),
+      cbz:
+          j['cbz'] as bool? ??
+          (j['url'] is String && (j['url'] as String).isNotEmpty
+              ? (j['url'] as String).toLowerCase().endsWith('.cbz')
+              : switch (m['mediaType']) {
+                  'application/zip' || 'application/vnd.comicbook+zip' => true,
+                  'application/pdf' ||
+                  'application/epub+zip' ||
+                  'application/x-rar-compressed' ||
+                  'application/x-7z-compressed' => false,
+                  _ => null,
+                }),
       id: '${j['id'] ?? ''}',
       name: '${j['archiveName'] ?? j['name'] ?? ''}'.trim(),
       number: sourceChapterNumber(j),
@@ -108,6 +131,7 @@ class LibraryBook {
 
   Map<String, dynamic> toCache() => {
     'id': id,
+    if (storagePath != null) 'storagePath': storagePath,
     'name': name,
     'number': number,
     'pages': pages,
@@ -118,6 +142,7 @@ class LibraryBook {
 
   factory LibraryBook.fromCache(Map entry) => LibraryBook.fromJson({
     'id': entry['id'],
+    'storagePath': entry['storagePath'],
     'name': entry['name'],
     'archiveNumber': entry['number'],
     'media': {'pagesCount': entry['pages']},

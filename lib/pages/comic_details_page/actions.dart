@@ -142,11 +142,26 @@ abstract mixin class _ComicPageActions {
     final server = Nas.current;
     final series = knownSeriesId;
     if (server == null || series == null) return {};
-    return LocalManager()
-            .find(offlineSeriesId(server.cacheScope, series), ComicType.local)
+    final books = knownLibraryBooks ?? const <LibraryBook>[];
+    final folder = sharedStorageFolder(server.cacheScope, series, books);
+    final saved =
+        LocalManager()
+            .find(
+              offlineSeriesId(
+                server.cacheScope,
+                folder == null ? series : 'files:$folder',
+              ),
+              ComicType.local,
+            )
             ?.downloadedChapters
             .toSet() ??
-        {};
+        <String>{};
+    if (folder == null) return saved;
+    return {
+      for (final book in books)
+        if (saved.contains(offlineChapterId(book.storagePath!)))
+          offlineChapterId(book.id),
+    };
   }
 
   Map<int, LibraryBook> get mappedBooks {
@@ -258,6 +273,13 @@ abstract mixin class _ComicPageActions {
       final mapped = mappedBooks;
       final series = knownSeriesId;
       final offline = offlineSaved;
+      final folder = server == null || series == null
+          ? null
+          : sharedStorageFolder(
+              server.cacheScope,
+              series,
+              knownLibraryBooks ?? const <LibraryBook>[],
+            );
       final fromLibrary = <int, String>{};
       for (final (i, ep) in ids.indexed) {
         final book = mapped[i];
@@ -280,7 +302,7 @@ abstract mixin class _ComicPageActions {
             book.id.isNotEmpty &&
             book.pages > 0 &&
             book.pages <= 5000) {
-          fromLibrary[i] = book.id;
+          fromLibrary[i] = folder == null ? book.id : book.storagePath!;
           labels[i] = '从漫画库下载 · 不请求图源';
         } else if (state == 'ready') {
           labels[i] = '已收齐，选中后完成入库';
@@ -360,7 +382,8 @@ abstract mixin class _ComicPageActions {
           : online.map((i) => ids[i]).toList();
       if (local) {
         if (copies.isNotEmpty) {
-          final offlineId = offlineSeriesId(server!.cacheScope, series!);
+          final targetSeries = folder == null ? series! : 'files:$folder';
+          final offlineId = offlineSeriesId(server!.cacheScope, targetSeries);
           if (manager.isDownloading(offlineId, ComicType.local)) {
             App.rootContext.showMessage(message: '这本漫画正在从漫画库下载');
             return;
@@ -368,10 +391,11 @@ abstract mixin class _ComicPageActions {
           manager.addTask(
             LibraryDownloadTask(
               server.cacheScope,
-              series,
+              targetSeries,
               comic.title,
               comic.findAuthor() ?? '',
               copies,
+              storageFolder: folder,
             ),
           );
           if (online.isEmpty) {

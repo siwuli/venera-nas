@@ -17,6 +17,7 @@ class LibraryConnection {
   bool indexed = false;
   bool chapterStatus = false;
   bool transferStatus = false;
+  bool originalFile = false;
   bool serverDirect = true;
   int? maxDownloadThreads;
   Map<String, int> threadOptions(int requested) {
@@ -213,6 +214,7 @@ class LibraryConnection {
       indexed = reply['jmIndex'] == true;
       chapterStatus = reply['chapterStatus'] == 1;
       transferStatus = reply['transferStatus'] == 1;
+      originalFile = reply['originalFile'] == 1;
       serverDirect = reply['direct'] != false;
       final limit = reply['maxDownloadThreads'];
       maxDownloadThreads = limit is int && limit >= 1 && limit <= 16
@@ -425,11 +427,15 @@ class LibraryConnection {
     return (series: LibrarySeries.fromJson(series), books: books);
   }
 
-  Future<Uint8List> _imageBytes(String path, {required bool post}) async {
+  Future<Uint8List> _imageBytes(
+    String path, {
+    required bool post,
+    List<int>? body,
+  }) async {
     final response = await request(
       post ? 'POST' : 'GET',
       path,
-      bytes: post ? Uint8List(0) : null,
+      bytes: post ? (body ?? Uint8List(0)) : null,
     );
     final code = response.statusCode;
     const limit = 48 * 1024 * 1024;
@@ -450,6 +456,12 @@ class LibraryConnection {
         ? _imageBytes('/library/series/$encoded/thumbnail', post: true)
         : _imageBytes('/api/v1/series/$encoded/thumbnail', post: false);
   }
+
+  Future<Uint8List> storageCover(String folder) => _imageBytes(
+    '/library/storage/cover',
+    post: true,
+    body: utf8.encode(jsonEncode({'path': folder})),
+  );
 
   Future<Uint8List> bookThumbnail(String id) {
     final encoded = Uri.encodeComponent(id);
@@ -619,6 +631,86 @@ class LibraryConnection {
           return b;
         })
         .pipe(output.openWrite());
+  }
+
+  Future<List<({String name, bool directory})>> storageList(String path) async {
+    if (davOnly) return davList(path);
+    if (!bridge || !originalFile) throw '接收服务需要升级才能浏览原文件';
+    final rows =
+        await json('POST', '/library/storage/list', {'path': path}) as List;
+    return [
+      for (final row in rows)
+        (name: row['name'] as String, directory: row['directory'] == true),
+    ];
+  }
+
+  Future<({LibrarySeries series, List<LibraryBook> books})> storageDetail(
+    String folder,
+    Map<String, String> roots,
+  ) async {
+    final parts = folder.isEmpty ? <String>[] : folder.split('/');
+    final label = bridge ? roots[parts.removeAt(0)] : name;
+    if (label == null) throw '存储目录已变化，请重新选择';
+    final files = await storageList(folder);
+    final books = <LibraryBook>[];
+    for (final entry in files) {
+      if (entry.directory || !entry.name.toLowerCase().endsWith('.cbz')) {
+        continue;
+      }
+      final path = [if (folder.isNotEmpty) folder, entry.name].join('/');
+      books.add(
+        LibraryBook.fromJson({
+          'name': entry.name.substring(0, entry.name.length - 4),
+          'id': path,
+          'storagePath': path,
+          'cbz': true,
+        }),
+      );
+    }
+    String sortKey(String name) =>
+        name.replaceAllMapped(RegExp(r'\d+'), (m) => m[0]!.padLeft(14, '0'));
+    books.sort((a, b) => sortKey(a.name).compareTo(sortKey(b.name)));
+    return (
+      series: LibrarySeries.fromJson({
+        'id': 'files:$folder',
+        'name': parts.lastOrNull ?? label,
+        'destination': {
+          'label': label,
+          'path': parts.isEmpty ? '根目录' : parts.join('/'),
+        },
+      }),
+      books: books,
+    );
+  }
+
+  Future<HttpClientResponse> originalResponse(
+    LibraryBook book,
+    Map<String, String> headers,
+  ) {
+    if (davOnly) {
+      if (!book.id.toLowerCase().endsWith('.cbz')) throw '只支持 CBZ 文件';
+      return request(
+        'GET',
+        _davDirectory(book.id),
+        webdav: true,
+        headers: headers,
+      );
+    }
+    if (bridge) {
+      final file = book.storagePath;
+      if (file == null || !originalFile) throw '没有原文件地址，请从服务器目录下载';
+      return request(
+        'POST',
+        '/library/storage/file',
+        bytes: utf8.encode(jsonEncode({'path': file})),
+        headers: {...headers, 'Content-Type': 'application/json'},
+      );
+    }
+    return request(
+      'GET',
+      '/api/v1/books/${Uri.encodeComponent(book.id)}/file',
+      headers: headers,
+    );
   }
 
   // MKCOL, PUT to a temporary resource, then MOVE without overwriting.

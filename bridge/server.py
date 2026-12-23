@@ -1,7 +1,7 @@
 """Venera -> Komga. Python 3.12, python3-requests. The work directory is private."""
 
 import base64, hashlib, hmac, http.client, ipaddress, json, os, re, shutil, socket, ssl
-import errno
+import errno, stat
 import threading, time, zipfile, queue, logging, secrets, requests
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
@@ -559,6 +559,10 @@ def book_dto(b, ordinals=None):
     )
     if isinstance(b.get("metadata"), dict) and b["metadata"].get("number") is not None:
         out["sourceNumber"] = b["metadata"]["number"]
+    if type(b.get("sizeBytes")) is int:
+        out["sizeBytes"] = b["sizeBytes"]
+    if isinstance(b.get("url"), str):
+        out["cbz"] = b["url"].lower().endswith(".cbz")
     name = b.get("name")
     if ordinals and name in ordinals:
         number = ordinals[name]
@@ -862,6 +866,7 @@ def route(path, b):
             "jmIndex": True,
             "chapterStatus": 1,
             "transferStatus": 1,
+            "originalFile": 1,
             "maxDownloadThreads": MAX_THREADS,
             "direct": bool(C.get("direct", True)),
             "ticketHeaders": ["x-image-ticket"],
@@ -871,6 +876,18 @@ def route(path, b):
                 if (BASE / component(k)).is_dir() and not linked_directory(BASE / k)
             },
         }
+    if path == "/library/storage/list":
+        return storage_list(json.loads(b)["path"])
+    if path == "/library/storage/cover":
+        folder = storage_path(json.loads(b)["path"])
+        for item in folder.iterdir():
+            if (item.stem.casefold() in ("cover", "poster") and
+                    item.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")
+                    and not linked_directory(item) and item.is_file()):
+                with item.open("rb") as fp:
+                    data = fp.read(MAX + 1)
+                return data, IMAGE_MIME[kind(data)]
+        raise ValueError()
     if path == "/library/jm-index":
         root = json.loads(b)["root"]
         by_id, _ = library_index(root)
@@ -967,9 +984,17 @@ def route(path, b):
         dest = info.get("destination")
         rows = read_chapters(target(dest)) if dest else {}
         ordinals = {v["name"][:-4]: v["number"] for v in rows.values()}
+        items = []
+        for book_row in books:
+            row = book_dto(book_row, ordinals)
+            if dest and row.get("cbz") and not book_row.get("deleted"):
+                remote = Path(book_row["url"])
+                if remote.parent == Path(series["url"]):
+                    row["storagePath"] = "/".join([dest["root"], dest["path"], remote.name])
+            items.append(row)
         return {
             "series": info,
-            "books": [book_dto(x, ordinals) for x in books],
+            "books": items,
         }
     match = re.fullmatch(r"/library/series/([A-Za-z0-9_-]{1,64})/thumbnail", path)
     if match:
@@ -1125,11 +1150,113 @@ def route(path, b):
     return {"state": "done"}
 
 
+def storage_path(relative):
+    # The Bridge token grants access only to configured storage roots.
+    require(isinstance(relative, str) and len(relative.encode()) <= 4096)
+    parts = relative.split("/")
+    require(1 <= len(parts) <= 32 and parts[0] in C["roots"])
+    file = BASE
+    for part in parts:
+        require(part and not part.startswith(".") and len(part.encode()) <= 255)
+        require(not re.search(r'[\\:\x00-\x1f]', part))
+        file /= part
+        require(not linked_directory(file))
+    require(file.resolve(strict=True).is_relative_to(BASE / parts[0]))
+    return file
+
+
+def storage_list(relative):
+    folder = storage_path(relative)
+    require(folder.is_dir())
+    entries = []
+    for item in folder.iterdir():
+        name = item.name
+        if name.startswith(".") or re.search(r'[\\:\x00-\x1f]', name):
+            continue
+        if linked_directory(item):
+            continue
+        if item.is_dir():
+            entries.append(dict(name=name, directory=True))
+        elif item.suffix.lower() == ".cbz" and item.is_file():
+            entries.append(dict(name=name, directory=False, sizeBytes=item.stat().st_size))
+    return sorted(entries, key=lambda row: (not row["directory"], row["name"]))
+
+
+def original_book(relative):
+    file = storage_path(relative)
+    require(file.suffix.lower() == ".cbz" and file.is_file())
+    fd = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+    stream = os.fdopen(fd, "rb")
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode))
+        require(0 < info.st_size <= 1024**3)
+        if os.name == "posix" and Path("/proc/self/fd").exists():
+            require(Path(f"/proc/self/fd/{fd}").resolve(strict=True) == file)
+        tag = fingerprint([relative, info.st_dev, info.st_ino, info.st_size,
+                           info.st_mtime_ns, info.st_ctime_ns])
+        return stream, info.st_size, f'"{tag}"'
+    except Exception:
+        stream.close()
+        raise
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         pass
+
+    def send_original(self, relative):
+        try:
+            stream, total, tag = original_book(relative)
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, KeyError, TypeError, FileNotFoundError):
+            self.send_error(404)
+            return
+        except (OSError, requests.RequestException):
+            self.send_error(502)
+            return
+        with stream:
+            start, end = 0, total - 1
+            span = self.headers.get("Range")
+            partial = span is not None and self.headers.get("If-Range", tag) == tag
+            if partial:
+                m = re.fullmatch(r"bytes=(\d{1,12})-(\d{0,12})", span)
+                if m:
+                    start = int(m[1])
+                    if m[2]:
+                        end = min(end, int(m[2]))
+                if not m or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            left = end - start + 1
+            stream.seek(start)
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "application/vnd.comicbook+zip")
+            self.send_header("Content-Length", str(left))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("ETag", tag)
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.end_headers()
+            try:
+                while left:
+                    block = stream.read(min(256 * 1024, left))
+                    if not block:
+                        self.close_connection = True
+                        return
+                    self.wfile.write(block)
+                    left -= len(block)
+            except OSError:
+                self.close_connection = True
 
     def do_POST(self):
         if not hmac.compare_digest(
@@ -1142,6 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
             require(0 <= n <= (MAX if self.path.startswith("/page/") else 8 * 1024**2))
             body = self.rfile.read(n)
             require(len(body) == n)
+            if self.path == "/library/storage/file":
+                return Handler.send_original(self, json.loads(body)["path"])
             if self.path.startswith("/library/") or self.path == "/status/tasks":
                 data = route(self.path, body)
             else:

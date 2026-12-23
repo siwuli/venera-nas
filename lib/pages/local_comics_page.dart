@@ -443,14 +443,27 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
                     },
                   ),
                 FilledButton(
-                  onPressed: () {
-                    context.pop();
-                    LocalManager().batchDeleteComics(
-                      comics,
-                      removeComicFile,
-                      removeFavoriteAndHistory,
+                  onPressed: () async {
+                    final loading = showLoadingDialog(
+                      context,
+                      barrierDismissible: false,
+                      allowCancel: false,
                     );
-                    isDeleted = true;
+                    try {
+                      await LocalManager().batchDeleteComics(
+                        comics,
+                        removeComicFile,
+                        removeFavoriteAndHistory,
+                      );
+                      isDeleted = true;
+                    } catch (error) {
+                      if (context.mounted) {
+                        context.showMessage(message: '清理文件失败 · $error');
+                      }
+                    } finally {
+                      loading.close();
+                    }
+                    if (context.mounted && isDeleted) context.pop();
                   },
                   child: Text("Confirm".tl),
                 ),
@@ -647,9 +660,21 @@ void showDeleteChaptersPopWindow(BuildContext context, LocalComic comic) {
                   children: [
                     FilledButton(
                       onPressed: () {
-                        Future.delayed(const Duration(milliseconds: 200), () {
-                          LocalManager().deleteComicChapters(comic, chapters);
-                        });
+                        Future.delayed(
+                          const Duration(milliseconds: 200),
+                          () async {
+                            try {
+                              await LocalManager().deleteComicChapters(
+                                comic,
+                                chapters,
+                              );
+                            } catch (error) {
+                              App.rootContext.showMessage(
+                                message: '清理章节失败 · $error',
+                              );
+                            }
+                          },
+                        );
                         App.rootContext.pop();
                       },
                       child: Text("Submit".tl),

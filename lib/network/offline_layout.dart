@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:venera/foundation/json_store.dart';
@@ -89,7 +90,7 @@ class OfflineLayout {
     final files = Map<String, String>.from(obj['files']);
     for (final name in files.values) {
       if (name.startsWith('.') ||
-          !name.endsWith('.cbz') ||
+          !name.toLowerCase().endsWith('.cbz') ||
           name.contains('/') ||
           name.contains(r'\') ||
           name.contains(':')) {
@@ -203,19 +204,20 @@ class OfflineLayout {
     String base,
     String id,
     List<String> keys,
-    String cover,
-  ) async {
+    String cover, {
+    bool onlySelected = false,
+  }) async {
     if (await _kind(base) != FileSystemEntityType.directory) return;
     final files = await _read(base, id);
     final legacy =
         p.basename(base) == id &&
         RegExp(r'^offline-[a-f0-9]{64}$').hasMatch(id);
     if (files == null && !legacy) return;
-    for (final key in keys) {
+    final owned = {...keys, if (!onlySelected) ...?files?.keys};
+    for (final key in owned) {
       final name = files?[key];
       if (name != null) {
-        final file = File(p.join(base, name));
-        if (await file.exists()) await file.delete();
+        await removeArchive(File(p.join(base, name)));
       } else if (legacy && RegExp(r'^book-[a-f0-9]{64}$').hasMatch(key)) {
         final old = Directory(p.join(base, key));
         if (await _kind(old.path) == FileSystemEntityType.directory) {
@@ -223,10 +225,16 @@ class OfflineLayout {
         }
       }
     }
+    await removeStaging(base, owned);
+    if (onlySelected &&
+        files != null &&
+        files.keys.any((key) => !owned.contains(key))) {
+      return;
+    }
     for (final name in [
       if (RegExp(r'^cover\.[a-zA-Z0-9]+$').hasMatch(cover)) cover,
-      if (files != null) marker,
       if (files != null && documentPath(base)) '$marker.bak',
+      if (files != null) marker,
     ]) {
       final file = File(p.join(base, name));
       if (await file.exists()) await file.delete();
@@ -235,14 +243,59 @@ class OfflineLayout {
     if (await folder.list(followLinks: false).isEmpty) await folder.delete();
   }
 
-  Future<File> target(String key, String title, {bool prepared = false}) async {
+  static Future<void> removeStaging(String base, Iterable<String> keys) async {
+    final folder = Directory(base);
+    if (!await folder.exists()) return;
+    final owned = keys.toSet();
+    final pattern = RegExp(r'^(?:\.partial-)?(book-[a-f0-9]{64})(?:-\d+)?$');
+    await for (final entry in folder.list(followLinks: false)) {
+      final match = pattern.firstMatch(p.basename(entry.path));
+      if (entry is Directory && match != null && owned.contains(match[1])) {
+        await entry.delete(recursive: true);
+      }
+    }
+  }
+
+  static Future<void> discardUnpublished(
+    String base,
+    String id,
+    Set<String> pending,
+    Set<String> keep,
+  ) async {
+    final files = await _read(base, id);
+    if (files == null) return;
+    final discard = pending.difference(keep).intersection(files.keys.toSet());
+    for (final key in discard) {
+      await removeArchive(File(p.join(base, files[key]!)));
+    }
+    await removeStaging(base, discard);
+  }
+
+  Future<File> target(
+    String key,
+    String title, {
+    bool prepared = false,
+    String? originalName,
+  }) async {
     final saved = files[key];
     if (saved != null) {
       final file = File(p.join(base.path, saved));
       if (await FileSystemEntity.isLink(file.path)) throw '无效的离线文件';
       return file;
     }
-    final stem = prepared
+    final portable =
+        originalName != null &&
+        !originalName.startsWith('.') &&
+        originalName.toLowerCase().endsWith('.cbz') &&
+        !RegExp(r'[/\\:*?"<>|\x00-\x1f]').hasMatch(originalName) &&
+        !RegExp(
+          r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+          caseSensitive: false,
+        ).hasMatch(originalName) &&
+        utf8.encode(originalName).length <= 235;
+    final stem = portable
+        ? originalName.substring(0, originalName.length - 4)
+        : prepared
         ? title
         : _safe(
             title.replaceFirst(RegExp(r'\.cbz$', caseSensitive: false), ''),
@@ -256,7 +309,9 @@ class OfflineLayout {
     }
     final names = files.values.map((n) => n.toLowerCase()).toSet();
     for (var n = 1; n <= 999; n++) {
-      final name = n == 1 ? '$stem.cbz' : '$stem ($n).cbz';
+      final name = n == 1
+          ? (portable ? originalName : '$stem.cbz')
+          : '$stem ($n).cbz';
       final file = File(p.join(base.path, name));
       if (names.contains(name.toLowerCase()) ||
           await _kind(file.path) != FileSystemEntityType.notFound) {
@@ -337,27 +392,7 @@ Future<void> packChapter(
     throw '同名章节已存在';
   }
   if (documentPath(output.path)) {
-    // SAF implements rename by copying. Mark an interrupted write so a
-    // restart never publishes a truncated CBZ as a completed chapter.
-    final pending = _pending(output);
-    await pending.writeAsBytes(
-      utf8.encode(p.basename(output.path)),
-      flush: true,
-    );
-    final created = await output.create(exclusive: true);
-    final sink = await created.open(mode: FileMode.write);
-    int bytes = 0;
-    try {
-      await for (final block in cbz(images())) {
-        await sink.writeFrom(block);
-        bytes += block.length;
-      }
-      await sink.flush();
-    } finally {
-      await sink.close();
-    }
-    if (await created.length() != bytes) throw '离线文件写入不完整';
-    await pending.delete();
+    await publishDocument(output, cbz(images()));
     return;
   }
   final temp = await output.parent.createTemp('.packing-');
@@ -376,40 +411,202 @@ Future<void> packChapter(
 File _pending(File output) =>
     File(p.join(p.dirname(output.path), '.${p.basename(output.path)}.partial'));
 
-Future<bool> chapterPacked(File output) async {
-  if (documentPath(output.path)) {
-    final pending = _pending(output);
-    if (await pending.exists()) {
-      if (utf8.decode(await pending.readAsBytes()) != p.basename(output.path)) {
-        throw '临时文件冲突';
+Future<void> removeArchive(File output) async {
+  final pending = _pending(output);
+  if (await FileSystemEntity.isLink(output.path) ||
+      await FileSystemEntity.isLink(pending.path)) {
+    throw '离线文件为链接，已停止清理';
+  }
+  if (await output.exists()) await output.delete();
+  if (await pending.exists() &&
+      utf8.decode(await pending.readAsBytes()) == p.basename(output.path)) {
+    await pending.delete();
+  }
+}
+
+Stream<List<int>> _documentBytes(File file, {bool allowEmpty = false}) async* {
+  final handle = await file.open();
+  try {
+    var left = await handle.length();
+    if (left == 0 && allowEmpty) return;
+    if (left <= 0 || left > 1025 * 1024 * 1024) throw '离线文件大小异常';
+    while (left > 0) {
+      final chunk = await handle.read(left.clamp(1, 512 * 1024));
+      if (chunk.isEmpty) throw '离线文件不完整';
+      yield chunk;
+      left -= chunk.length;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+Future<void> _clearPending(File output, {bool verified = false}) async {
+  try {
+    final marker = _pending(output);
+    if (await marker.exists()) await marker.delete();
+  } on FileSystemException {
+    // A verified chapter is readable even if a provider refuses to
+    // remove the marker. Explicit deletion will retry both files.
+    if (!verified && await _pending(output).exists()) throw '清除临时标记失败，请重试';
+  }
+}
+
+Future<void> publishDocument(File output, Stream<List<int>> blocks) async {
+  final pending = _pending(output);
+  if (await pending.exists() || await output.exists()) throw '离线文件已存在';
+  final token = p.basename(output.path);
+  var phase = '创建临时标记';
+  try {
+    await pending.writeAsBytes(utf8.encode(token), flush: true);
+    if (utf8.decode(await _pending(output).readAsBytes()) != token) {
+      throw '临时标记回读失败，已停止写入';
+    }
+    phase = '创建 CBZ';
+    final created = await output.create(exclusive: true);
+    var fullyWritten = false;
+    var closeReportedFailure = false;
+    Future<Digest> write() async {
+      final sink = await created.open(mode: FileMode.writeOnly);
+      try {
+        phase = '写入 CBZ';
+        Stream<List<int>> transfer() async* {
+          await for (final block in blocks) {
+            for (int offset = 0; offset < block.length; offset += 256 * 1024) {
+              await sink.writeFrom(
+                block,
+                offset,
+                (offset + 256 * 1024).clamp(0, block.length),
+              );
+            }
+            yield block;
+          }
+        }
+
+        final digest = await sha256.bind(transfer()).single;
+        fullyWritten = true;
+        phase = '关闭 CBZ';
+        return digest;
+      } finally {
+        // Never close the same descriptor twice. Some SAF providers report
+        // a generic error here even when the entire document is readable.
+        // Preserve any earlier write error. A completed stream still has to
+        // pass the independent full-file check below before publication.
+        try {
+          await sink.close();
+        } on FileSystemException catch (error) {
+          if (fullyWritten) {
+            if (error.osError != null) rethrow;
+            closeReportedFailure = true;
+          }
+        }
       }
-      if (await output.exists()) await output.delete();
-      await pending.delete();
+    }
+
+    late Digest expected;
+    try {
+      expected = await write();
+    } catch (_) {
+      // Preserve a potentially complete file if closing the handle failed.
+      if (!fullyWritten) await removeArchive(created);
+      rethrow;
+    }
+    phase = closeReportedFailure ? '关闭 CBZ 报错，重新打开并回读' : '回读 CBZ';
+    final actual = await sha256.bind(_documentBytes(File(output.path))).single;
+    if (actual != expected) {
+      throw closeReportedFailure
+          ? '关闭 CBZ 报错，回读校验失败，已保留原始页面'
+          : 'CBZ 回读校验失败，已保留原始页面';
+    }
+    await _clearPending(output, verified: true);
+  } on FileSystemException catch (error) {
+    throw '$phase失败 · ${error.osError?.message ?? error.message}';
+  }
+}
+
+bool _validChapter(String path, int? pages, bool original) {
+  final input = InputFileStream(path);
+  try {
+    final archive = ZipDecoder().decodeStream(input);
+    if (archive.files.isEmpty || (!original && archive.files.length > 5001)) {
       return false;
     }
+    var count = 0;
+    var remaining = 1024 * 1024 * 1024 + 1024 * 1024;
+    for (final entry in original ? archivePages(archive) : archive.files) {
+      if (!entry.isFile ||
+          entry.isSymbolicLink ||
+          entry.size <= 0 ||
+          entry.size > 48 * 1024 * 1024 ||
+          entry.size > remaining) {
+        return false;
+      }
+      if (entry.name != 'ComicInfo.xml') {
+        count++;
+        if (!original &&
+            p.basenameWithoutExtension(entry.name) !=
+                count.toString().padLeft(5, '0')) {
+          return false;
+        }
+      }
+      final bytes = entry.content;
+      if (bytes.length != entry.size || getCrc32(bytes) != entry.crc32) {
+        return false;
+      }
+      remaining -= entry.size;
+      entry.clear();
+    }
+    if (count > 0 && pages != null && pages > 0 && pages != count) {
+      throw '已保存的 CBZ 有 $count 页，与当前目录的 $pages 页不一致，已保留文件';
+    }
+    return count > 0;
+  } on ArchiveException {
+    return false;
+  } on RangeError {
+    return false;
+  } finally {
+    input.closeSync();
   }
-  return output.exists();
+}
+
+Future<bool> chapterPacked(
+  File output, {
+  int? pages,
+  String? cacheRoot,
+  bool original = false,
+}) async {
+  final pending = _pending(output);
+  if (!await pending.exists()) return output.exists();
+  if (await FileSystemEntity.isLink(pending.path) ||
+      utf8.decode(await pending.readAsBytes()) != p.basename(output.path)) {
+    throw '临时文件冲突';
+  }
+  if (!await output.exists()) {
+    await _clearPending(output);
+    return false;
+  }
+  final temp =
+      await (cacheRoot == null ? Directory.systemTemp : Directory(cacheRoot))
+          .createTemp('verify-cbz-');
+  try {
+    final copy = File(p.join(temp.path, 'check.cbz'));
+    await _documentBytes(output, allowEmpty: true).pipe(copy.openWrite());
+    if (await copy.length() != 0) {
+      final path = copy.path;
+      if (await Isolate.run(() => _validChapter(path, pages, original))) {
+        await _clearPending(output, verified: true);
+        return true;
+      }
+    }
+  } finally {
+    await temp.delete(recursive: true);
+  }
+  await removeArchive(output);
+  return false;
 }
 
 Future<void> _copyDocument(File src, File dst) async {
-  final input = await src.open();
-  try {
-    final out = await dst.open(mode: FileMode.write);
-    try {
-      var left = await src.length();
-      if (left > 1025 * 1024 * 1024) throw '离线文件过大';
-      while (left > 0) {
-        final chunk = await input.read(left.clamp(1, 512 * 1024));
-        if (chunk.isEmpty) throw '离线文件不完整';
-        await out.writeFrom(chunk);
-        left -= chunk.length;
-      }
-    } finally {
-      await out.close();
-    }
-  } finally {
-    await input.close();
-  }
+  await _documentBytes(src).pipe(dst.openWrite());
 }
 
 Future<void> clearOfflineCache(

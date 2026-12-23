@@ -27,6 +27,7 @@ class LibraryPage extends StatefulWidget {
 
 class _LibraryPageState extends State<LibraryPage> {
   bool? _localTab;
+  bool _komga = false;
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder(
@@ -36,61 +37,78 @@ class _LibraryPageState extends State<LibraryPage> {
       final local = server == null || (_localTab ?? false);
       return Scaffold(
         appBar: widget.embedded ? null : AppBar(title: const Text('漫画库')),
-        body: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-              child: Row(
-                children: [
-                  if (server == null) ...[
-                    const Expanded(
-                      child: Text(
-                        '本机书库',
-                        style: TextStyle(fontWeight: FontWeight.w600),
+        body: SafeArea(
+          top: widget.embedded,
+          bottom: false,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+                child: Row(
+                  children: [
+                    if (server == null) ...[
+                      const Expanded(
+                        child: Text(
+                          '本机书库',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
                       ),
-                    ),
-                    TextButton.icon(
-                      onPressed: Nas.configure,
-                      icon: const Icon(Icons.add_link),
-                      label: const Text('连接漫画库'),
-                    ),
-                  ] else ...[
-                    Expanded(
-                      child: SegmentedButton<bool>(
-                        showSelectedIcon: false,
-                        segments: [
-                          const ButtonSegment(value: true, label: Text('手机本地')),
-                          ButtonSegment(
-                            value: false,
-                            label: Text(
-                              server.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                      TextButton.icon(
+                        onPressed: Nas.configure,
+                        icon: const Icon(Icons.add_link),
+                        label: const Text('连接漫画库'),
+                      ),
+                    ] else ...[
+                      Expanded(
+                        child: SegmentedButton<bool>(
+                          showSelectedIcon: false,
+                          segments: [
+                            const ButtonSegment(
+                              value: true,
+                              label: Text('手机本地'),
                             ),
-                          ),
-                        ],
-                        selected: {local},
-                        onSelectionChanged: (s) =>
-                            setState(() => _localTab = s.first),
+                            ButtonSegment(
+                              value: false,
+                              label: Text(
+                                server.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                          selected: {local},
+                          onSelectionChanged: (s) =>
+                              setState(() => _localTab = s.first),
+                        ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: '连接设置',
-                      onPressed: Nas.configure,
-                      icon: const Icon(Icons.tune),
-                    ),
+                      if (server.bridge && !local)
+                        IconButton(
+                          tooltip: _komga ? '服务器目录' : 'Komga 阅读器',
+                          icon: Icon(
+                            _komga
+                                ? Icons.folder_outlined
+                                : Icons.menu_book_outlined,
+                          ),
+                          onPressed: () => setState(() => _komga = !_komga),
+                        ),
+                      IconButton(
+                        tooltip: '连接设置',
+                        onPressed: Nas.configure,
+                        icon: const Icon(Icons.tune),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
-            ),
-            Expanded(
-              child: local
-                  ? const LocalComicsPage(embedded: true)
-                  : server.davOnly
-                  ? WebDavLibrary(key: ObjectKey(server), server: server)
-                  : _RemoteLibrary(key: ObjectKey(server)),
-            ),
-          ],
+              Expanded(
+                child: local
+                    ? const LocalComicsPage(embedded: true)
+                    : server.davOnly || server.bridge && !_komga
+                    ? StorageLibrary(key: ObjectKey(server), server: server)
+                    : _RemoteLibrary(key: ObjectKey(server)),
+              ),
+            ],
+          ),
         ),
       );
     },
@@ -516,8 +534,16 @@ class LibrarySeriesPage extends StatefulWidget {
 
 class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
   late final _server = Nas.current;
-  String get _localId =>
-      offlineSeriesId(_server?.cacheScope ?? '', widget.seriesId);
+  String? get _folder =>
+      sharedStorageFolder(_server?.cacheScope ?? '', widget.seriesId, _books);
+  String get _localId {
+    final folder = _folder;
+    return offlineSeriesId(
+      _server?.cacheScope ?? '',
+      folder == null ? widget.seriesId : 'files:$folder',
+    );
+  }
+
   LocalComic? get _offline => LocalManager().find(_localId, ComicType.local);
 
   void _changed() {
@@ -536,11 +562,14 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     if (series == null || server == null || server != Nas.current) return;
     final manager = LocalManager();
     final snapshot = List<LibraryBook>.of(_books);
+    final folder = _folder;
     final saved = _offline?.downloadedChapters.toSet() ?? <String>{};
     final locked = <int>{};
     final labels = <int, String>{};
     for (final (i, book) in snapshot.indexed) {
-      if (saved.contains(offlineChapterId(book.id))) {
+      if (saved.contains(
+        offlineChapterId(folder == null ? book.id : book.storagePath!),
+      )) {
         locked.add(i);
         labels[i] = '手机已下载';
       } else if (book.id.isEmpty || book.pages <= 0 || book.pages > 5000) {
@@ -575,10 +604,14 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     manager.addTask(
       LibraryDownloadTask(
         server.cacheScope,
-        widget.seriesId,
+        folder == null ? widget.seriesId : 'files:$folder',
         series.name,
         series.authors,
-        [for (final i in selected) snapshot[i].id],
+        [
+          for (final i in selected)
+            folder == null ? snapshot[i].id : snapshot[i].storagePath!,
+        ],
+        storageFolder: folder,
       ),
     );
     context.showMessage(message: '已加入手机下载队列，完成后可在「本地」阅读');
@@ -708,6 +741,7 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     final series = _series;
     final next = nextLibraryBook(_books);
     final offline = _offline;
+    final folder = _folder;
     final saved = offline?.downloadedChapters.toSet() ?? <String>{};
     final busy = LocalManager().isDownloading(_localId, ComicType.local);
     final children = <Widget>[];
@@ -847,7 +881,9 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
         children.add(
           _BookTile(
             book: book,
-            offline: saved.contains(offlineChapterId(book.id)),
+            offline: saved.contains(
+              offlineChapterId(folder == null ? book.id : book.storagePath!),
+            ),
             onTap: () => _open(book),
           ),
         );
