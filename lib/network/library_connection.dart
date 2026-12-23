@@ -191,6 +191,7 @@ class LibraryConnection {
     }
   }
 
+  final Map<String, String> _libraryLabels = {};
   Future<Map<String, String>> libraries() async {
     if (davOnly) {
       validate();
@@ -224,6 +225,9 @@ class LibraryConnection {
       for (final entry in list)
         entry['id'].toString(): entry['name'].toString(),
     };
+    _libraryLabels
+      ..clear()
+      ..addAll(roots);
     // Direct Komga does not advertise an instance ID.
     final keys = roots.keys.toList()..sort();
     data['serverId'] =
@@ -401,6 +405,7 @@ class LibraryConnection {
       );
       rawBooks = res['content'] as List? ?? [];
     }
+    series['offlineLabel'] = _libraryLabels[series['libraryId']];
     if (series['id'] != id) throw '漫画库返回的系列编号不匹配';
     if (series['deleted'] == true) rawBooks = [];
     final books =

@@ -104,11 +104,23 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
       if (server == null || server.davOnly || scope != server.cacheScope) {
         throw '请切回原漫画库';
       }
+      if (!server.bridge) {
+        await server.libraries();
+        check();
+        if (scope != server.cacheScope) throw '漫画库已更换，请重新选择';
+      }
       final detail = await server.seriesDetail(seriesId);
       check();
       if (detail.series.id != seriesId) throw '漫画库返回的系列不匹配';
       final byId = {for (final b in detail.books) b.id: b};
       if (byId.length != detail.books.length) throw '服务器返回重复章节编号';
+      final layout = await OfflineLayout.open(
+        manager.path,
+        detail.series,
+        id,
+        existing: manager.find(id, comicType)?.directory,
+      );
+      int threads() => downloadThreadCount(appdata.settings['downloadThreads']);
       for (final (index, bookId) in books.indexed) {
         check();
         final before = manager.find(id, comicType);
@@ -116,29 +128,42 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
         if (before?.downloadedChapters.contains(chapter) == true) continue;
         final book = byId[bookId];
         if (book == null) throw '章节已变更，请重新选择';
-        final base = Directory(FilePath.join(manager.path, id));
-        final writer = OfflineChapter(base, book);
-        _pending = writer;
-        await writer.save(
-          server,
-          check: check,
-          threads: () => downloadThreadCount(
-            appdata.settings['downloadThreads'],
-          ).clamp(1, 4),
-          progress: (n, bytes) {
-            if (run != _epoch) return;
-            onData(bytes);
-            progress = (index + n / book.pages) / books.length;
-            message =
-                '漫画库 → 手机 · ${index + 1}/${books.length} 章 · $n/${book.pages} 页';
-            notifyListeners();
-          },
+        final output = await layout.target(chapter, book.nameLabel);
+        final writer = OfflineChapter(
+          layout.base,
+          book,
+          staging: documentPath(layout.base.path)
+              ? Directory(FilePath.join(App.cachePath, 'offline-staging', id))
+              : null,
         );
+        _pending = writer;
+        final packed = await chapterPacked(output);
+        if (!packed) {
+          await writer.save(
+            server,
+            check: check,
+            threads: threads,
+            progress: (n, bytes) {
+              if (run != _epoch) return;
+              onData(bytes);
+              progress = (index + n / book.pages) / books.length;
+              message =
+                  '漫画库 → 手机 · ${index + 1}/${books.length} 章 · $n/${book.pages} 页 · 最多 ${threads()} 线';
+              notifyListeners();
+            },
+          );
+        }
         check();
         final artwork = before != null && await before.coverFile.exists()
             ? before.cover
             : await writer.cover(server, seriesId);
         check();
+        if (!packed) {
+          message = '正在保存 ${output.name}';
+          notifyListeners();
+          await saveOfflineArchive(writer.dest, output, book.pages);
+          check();
+        }
         final current = manager.find(id, comicType);
         final previous = current?.chapters?.allChapters ?? <String, String>{};
         final catalog = offlineChapters(detail.books, previous, {
@@ -152,7 +177,7 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
             title: title,
             subtitle: author,
             tags: const ['漫画库离线'],
-            directory: id,
+            directory: layout.relative,
             chapters: ComicChapters(catalog),
             cover: artwork,
             comicType: comicType,
@@ -161,6 +186,9 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
           ),
         );
         manager.remapOfflineHistory(id, previous.keys.toList(), nextKeys);
+        if (!packed || await writer.dest.exists()) {
+          await writer.dest.deleteIgnoreError(recursive: true);
+        }
         _pending = null;
       }
       check();

@@ -4,6 +4,7 @@ import 'comic_details_page/chapter_selection.dart';
 import 'package:venera/foundation/local.dart';
 import 'package:venera/network/download.dart';
 import 'package:venera/network/library_offline.dart';
+import 'package:venera/network/offline_layout.dart';
 import 'webdav_library.dart';
 
 import 'package:flutter/material.dart';
@@ -557,7 +558,8 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
             titles: [for (final b in snapshot) b.nameLabel],
             downloaded: locked,
             labels: labels,
-            destination: '${series.name} · 从漫画库下载',
+            destination:
+                '手机本地 / ${_offline?.directory ?? offlineFolders(series).join(' / ')}',
             onConfirm: (indices) => Navigator.of(ctx).pop(indices),
           ),
         ),

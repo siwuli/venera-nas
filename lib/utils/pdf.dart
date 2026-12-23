@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'package:flutter_saf/flutter_saf.dart';
 import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/local.dart';
+import 'package:venera/network/offline_layout.dart';
 import 'package:venera/utils/image.dart';
 import 'package:venera/utils/io.dart';
 import 'package:zip_flutter/zip_flutter.dart';
@@ -14,13 +15,12 @@ Future<void> _createPdfFromComic({
   required LocalComic comic,
   required String savePath,
   required String localPath,
+  required String cachePath,
   required DecodeImage decodeImage,
 }) async {
   var images = <String>[];
 
-  var baseDir = comic.directory.contains('/') || comic.directory.contains('\\')
-      ? comic.directory
-      : FilePath.join(localPath, comic.directory);
+  var baseDir = comic.resolveDirectory(localPath);
 
   // add cover
   images.add(FilePath.join(baseDir, comic.cover));
@@ -51,6 +51,14 @@ Future<void> _createPdfFromComic({
     }
   } else {
     for (var chapter in comic.downloadedChapters) {
+      if (comic.isLibraryCopy) {
+        final file = await OfflineLayout.lookup(baseDir, comic.id, chapter);
+        if (file != null) {
+          final pages = await offlineImages(file, cachePath);
+          images.addAll(pages.map((e) => e.path));
+          continue;
+        }
+      }
       var files = Directory(FilePath.join(baseDir, chapter)).listSync();
       reorderFiles(files);
       for (var file in files) {
@@ -72,6 +80,7 @@ Future<void> _createPdfFromComic({
 Future<Isolate> _runIsolate(
     LocalComic comic, String savePath, SendPort sendPort) {
   var localPath = LocalManager().path;
+  final cachePath = App.cachePath;
   return Isolate.spawn<SendPort>(
     (sendPort) => overrideIO(
       () async {
@@ -106,6 +115,7 @@ Future<Isolate> _runIsolate(
           comic: comic,
           savePath: savePath,
           localPath: localPath,
+          cachePath: cachePath,
           decodeImage: decodeImage,
         );
 

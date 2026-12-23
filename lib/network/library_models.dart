@@ -12,6 +12,7 @@ class LibrarySeries {
   final String authors;
   final String summary;
   final Map<String, String>? destination;
+  final String? offlineLabel;
 
   const LibrarySeries({
     required this.id,
@@ -25,6 +26,7 @@ class LibrarySeries {
     required this.authors,
     required this.summary,
     this.destination,
+    this.offlineLabel,
   });
 
   factory LibrarySeries.fromJson(Map<String, dynamic> j) {
@@ -46,6 +48,7 @@ class LibrarySeries {
                 .where((e) => e.isNotEmpty)
                 .join(' / ')
           : '${authors ?? ''}'.trim(),
+      offlineLabel: j['offlineLabel'] as String?,
       destination: j['destination'] is Map
           ? Map<String, String>.from(j['destination'])
           : null,

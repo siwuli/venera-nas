@@ -36,11 +36,12 @@ Map<String, String> offlineChapters(
 class OfflineChapter {
   final Directory base;
   final LibraryBook book;
-  OfflineChapter(this.base, this.book);
+  final Directory? staging;
+  OfflineChapter(this.base, this.book, {this.staging});
   String get key => offlineChapterId(book.id);
-  Directory get dest => Directory(p.join(base.path, key));
+  Directory get dest => Directory(p.join((staging ?? base).path, key));
   Directory get stage =>
-      Directory(p.join(base.path, '.partial-$key-${book.pages}'));
+      Directory(p.join((staging ?? base).path, '.partial-$key-${book.pages}'));
 
   Future<List<File>> _files(Directory dir) async {
     if (await FileSystemEntity.isLink(dir.path)) throw '本地章节路径无效';
@@ -78,7 +79,8 @@ class OfflineChapter {
       throw '章节页数或编号无效';
     }
     if (await FileSystemEntity.isLink(base.path)) throw '本地目录无效';
-    await base.create(recursive: true);
+    if (!await base.exists()) await base.create(recursive: true);
+    await staging?.create(recursive: true);
     check();
     if (await dest.exists()) {
       if ((await _present(dest)).length != book.pages) {
@@ -104,7 +106,9 @@ class OfflineChapter {
       }
       final tmp = File(p.join(stage.path, '.$page.tmp'));
       if (await FileSystemEntity.isLink(tmp.path)) throw '临时文件无效';
-      await tmp.writeAsBytes(bytes, flush: true);
+      // Publish only closed page files. Avoid a separate storage sync for
+      // every image on Android, which serializes concurrent page downloads.
+      await tmp.writeAsBytes(bytes);
       check();
       await tmp.rename(p.join(stage.path, '$page${type.ext}'));
       saved.add(page);
@@ -139,7 +143,7 @@ class OfflineChapter {
     final name = 'cover${p.extension(first.path)}';
     final output = p.join(base.path, name);
     if (await FileSystemEntity.isLink(output)) throw '封面路径无效';
-    await first.copy(output);
+    await File(output).writeAsBytes(await first.readAsBytes(), flush: true);
     return name;
   }
 }

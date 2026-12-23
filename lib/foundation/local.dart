@@ -10,6 +10,7 @@ import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/network/download.dart';
+import 'package:venera/network/offline_layout.dart';
 import 'package:venera/pages/reader/reader.dart';
 import 'package:venera/utils/io.dart';
 
@@ -76,9 +77,16 @@ class LocalComic with HistoryMixin implements Comic {
 
   File get coverFile => File(FilePath.join(baseDir, cover));
 
-  String get baseDir => (directory.contains('/') || directory.contains('\\'))
+  bool get isLibraryCopy =>
+      comicType == ComicType.local &&
+      RegExp(r'^offline-[a-f0-9]{64}$').hasMatch(id);
+
+  String resolveDirectory(String root) =>
+      !isLibraryCopy && (directory.contains('/') || directory.contains('\\'))
       ? directory
-      : FilePath.join(LocalManager().path, directory);
+      : FilePath.join(root, directory);
+
+  String get baseDir => resolveDirectory(LocalManager().path);
 
   @override
   String get description => "";
@@ -284,6 +292,9 @@ class LocalManager with ChangeNotifier {
     }
     _checkPathValidation();
     _checkNoMedia();
+    clearOfflineCache(App.cachePath, expiredOnly: true).catchError((Object e) {
+      Log.error('LocalManager', '清理离线阅读缓存失败：$e');
+    });
     await ComicSourceManager().ensureInit();
     restoreDownloadingTasks();
   }
@@ -420,6 +431,17 @@ class LocalManager with ChangeNotifier {
       var cid = ep is int
           ? comic.chapters!.ids.elementAt(ep - 1)
           : (ep as String);
+      if (comic.isLibraryCopy) {
+        final archive = await OfflineLayout.lookup(
+          comic.baseDir,
+          comic.id,
+          cid,
+        );
+        if (archive != null) {
+          final pages = await offlineImages(archive, App.cachePath);
+          return pages.map((f) => 'file://${f.path}').toList();
+        }
+      }
       cid = getChapterDirectoryName(cid);
       directory = Directory(FilePath.join(directory.path, cid));
     }
@@ -573,8 +595,21 @@ class LocalManager with ChangeNotifier {
     downloadingTasks.first.resume();
   }
 
+  void _removeLibraryFiles(LocalComic c) {
+    OfflineLayout.removeSeries(
+      c.baseDir,
+      c.id,
+      c.downloadedChapters,
+      c.cover,
+    ).catchError((Object e) {
+      Log.error('LocalManager', '无法清理离线文件：$e');
+    });
+  }
+
   void deleteComic(LocalComic c, [bool removeFileOnDisk = true]) {
-    if (removeFileOnDisk) {
+    if (removeFileOnDisk && c.isLibraryCopy) {
+      _removeLibraryFiles(c);
+    } else if (removeFileOnDisk) {
       var dir = Directory(FilePath.join(path, c.directory));
       dir.deleteIgnoreError(recursive: true);
     }
@@ -616,7 +651,7 @@ class LocalManager with ChangeNotifier {
     HistoryManager().addHistory(history);
   }
 
-  void deleteComicChapters(LocalComic c, List<String> chapters) {
+  Future<void> deleteComicChapters(LocalComic c, List<String> chapters) async {
     if (chapters.isEmpty) {
       return;
     }
@@ -657,6 +692,19 @@ class LocalManager with ChangeNotifier {
     }
     var shouldRemovedDirs = <Directory>[];
     for (var chapter in chapters) {
+      if (c.isLibraryCopy) {
+        if (!c.downloadedChapters.contains(chapter)) continue;
+        try {
+          final file = await OfflineLayout.lookup(c.baseDir, c.id, chapter);
+          if (file != null) {
+            await file.deleteIgnoreError();
+            continue;
+          }
+        } catch (e) {
+          Log.error('LocalManager', '无法清理离线章节：$e');
+          continue;
+        }
+      }
       var dir = Directory(
         FilePath.join(c.baseDir, getChapterDirectoryName(chapter)),
       );
@@ -683,7 +731,7 @@ class LocalManager with ChangeNotifier {
     _db.execute('BEGIN TRANSACTION;');
     try {
       for (var c in comics) {
-        if (removeFileOnDisk) {
+        if (removeFileOnDisk && !c.isLibraryCopy) {
           var dir = Directory(FilePath.join(path, c.directory));
           if (dir.existsSync()) {
             shouldRemovedDirs.add(dir);
@@ -711,6 +759,9 @@ class LocalManager with ChangeNotifier {
     notifyListeners();
 
     if (removeFileOnDisk) {
+      for (final c in comics.where((c) => c.isLibraryCopy)) {
+        _removeLibraryFiles(c);
+      }
       _deleteDirectories(shouldRemovedDirs);
     }
   }

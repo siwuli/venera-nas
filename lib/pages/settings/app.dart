@@ -96,6 +96,7 @@ class _AppSettingsState extends State<AppSettings> {
               allowCancel: false,
             );
             await CacheManager().clear();
+            await clearOfflineCache(App.cachePath);
             loadingDialog.close();
             context.showMessage(message: "Cache cleared".tl);
             setState(() {});

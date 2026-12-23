@@ -3,6 +3,7 @@ import 'chapter_preflight.dart';
 import 'source_failure.dart';
 import 'bridge_transfer.dart';
 import 'library_offline.dart';
+import 'offline_layout.dart';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_qjs/flutter_qjs.dart' show JSInvokable;

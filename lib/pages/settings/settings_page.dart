@@ -1,4 +1,5 @@
 import 'package:venera/network/nas.dart';
+import 'package:venera/network/offline_layout.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
