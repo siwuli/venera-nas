@@ -8,25 +8,6 @@ class AppSettings extends StatefulWidget {
 }
 
 class _AppSettingsState extends State<AppSettings> {
-  Future<void> _requestStorageAccess() async {
-    try {
-      final granted = await const MethodChannel(
-        'venera/storage',
-      ).invokeMethod<bool>('request');
-      if (!mounted) return;
-      if (granted == true) {
-        context.showMessage(message: '已获得所有文件访问权限，可以写入共享存储和 TF 卡');
-      } else {
-        context.showMessage(message: '尚未获得所有文件访问权限，请在本应用的系统权限页中允许');
-      }
-    } on PlatformException catch (e) {
-      if (mounted) {
-        context.showMessage(message: '无法打开存储权限页：${e.message ?? e.code}');
-      }
-    }
-    if (mounted) setState(() {});
-  }
-
   @override
   Widget build(BuildContext context) {
     return SmoothCustomScrollView(
@@ -72,17 +53,6 @@ class _AppSettingsState extends State<AppSettings> {
             },
           ),
         ).toSliver(),
-        if (App.isAndroid)
-          ListTile(
-            leading: const Icon(Icons.sd_storage_outlined),
-            title: const Text('授予存储访问权限'),
-            subtitle: const Text('安卓 11 以上需允许“所有文件访问权限”，然后才能直接写入 TF 卡'),
-            trailing: FilledButton(
-              onPressed: _requestStorageAccess,
-              child: const Text('去授权'),
-            ),
-            onTap: _requestStorageAccess,
-          ).toSliver(),
         _CallbackSetting(
           title: "Set New Storage Path".tl,
           actionTitle: "Set".tl,
