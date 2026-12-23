@@ -7,6 +7,24 @@ void check(bool ok, String label) {
 }
 
 void main() {
+  final titled = LibraryBook.fromJson({
+    'name': '第12章 · 01',
+    'archiveNumber': 12,
+    'archiveName': '01',
+    'number': 1,
+  });
+  check(
+    titled.nameLabel == '01' &&
+        titled.number == 12 &&
+        LibraryBook.fromCache(titled.toCache()).number == 12 &&
+        sourceChapterNumber({
+              'name': '01',
+              'number': 1,
+              'metadata': {'title': '01', 'number': '12'},
+            }) ==
+            12,
+    'archive identity beats a numeric chapter title',
+  );
   final five = LibraryBook.fromJson({
     'name': '05',
     'id': 'b',

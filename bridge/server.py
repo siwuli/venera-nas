@@ -94,6 +94,65 @@ def chapter_suffix(key):
     return " [" + key[:16] + "].cbz"
 
 
+INDEX = ".venera-chapters.json"
+
+
+def read_chapters(folder):
+    path = folder / INDEX
+    require(not path.is_symlink())
+    try:
+        data = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+    require(isinstance(data, dict) and data.get("version") == 1)
+    rows = data["chapters"]
+    require(isinstance(rows, dict))
+    used = set()
+    for tag, row in rows.items():
+        require(re.fullmatch(r"[a-f0-9]{16}", tag) and isinstance(row, dict))
+        name = component(row["name"])
+        require(name.endswith(".cbz") and name.casefold() not in used)
+        require(type(row["number"]) is int and 0 < row["number"] <= 99999999)
+        used.add(name.casefold())
+    return rows
+
+
+def save_chapters(folder, rows):
+    dest = folder / INDEX
+    require(not dest.is_symlink())
+    data = json.dumps(dict(version=1, chapters=rows), ensure_ascii=False).encode()
+    write(dest, data)
+
+
+def chapter_files(folder):
+    """Reserve old names even if deleted. Only a real file means 'done'."""
+    rows = read_chapters(folder)
+    paths = {tag: folder / row["name"] for tag, row in rows.items()}
+    reserved = {p.name.casefold() for p in paths.values()}
+    used = set(reserved)
+    try:
+        for path in folder.iterdir():
+            used.add(path.name.casefold())
+            # Before NAS 13 the tag was the last part of the file name.
+            match = re.search(r" \[([0-9a-f]{16})\]\.cbz$", path.name)
+            if path.name.casefold() in reserved:
+                continue
+            if match and match[1] not in rows:
+                paths[match[1]] = path
+            elif match and not paths[match[1]].exists():
+                paths[match[1]] = path
+    except FileNotFoundError:
+        pass
+    return paths, used
+
+
+def chapter_stem(title):
+    text = safe(re.sub(r"(?i)\.cbz$", "", title))
+    if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", text, re.I):
+        text = "_" + text
+    return text
+
+
 def book(m):
     require(type(m["count"]) is int and 0 < m["count"] <= 5000)
     require(all(isinstance(m[k], str) and len(m[k]) <= 4096 for k in ("title", "chapter")))
@@ -101,16 +160,18 @@ def book(m):
     d = target(m)
     if m["source"] == "jm":
         return key, d / f"{m['number']:02d}.cbz"
-    suffix = chapter_suffix(key)
-    existing = next(
-        (
-            p
-            for p in d.glob("*.cbz")
-            if p.name.endswith(suffix) and p.is_file() and not p.is_symlink()
-        ),
-        None,
-    )
-    return key, existing or d / (f"{m['number']:05d} " + safe(m["chapter"]) + suffix)
+    paths, used = chapter_files(d)
+    if key[:16] in paths:
+        path = paths[key[:16]]
+        require(not path.is_symlink() and
+                (not path.exists() or (path.is_file() and path.stat().st_size > 0)))
+        return key, path
+    stem = chapter_stem(m["chapter"])
+    for i in range(1, 10000):
+        name = f"{stem}.cbz" if i == 1 else f"{stem} ({i}).cbz"
+        if name.casefold() not in used:
+            return key, d / name
+    raise ValueError()
 
 
 def chapter_status(m):
@@ -121,15 +182,8 @@ def chapter_status(m):
     folder = target(m)
     # One directory scan per batch. Do not interpret I/O errors as an empty
     # directory: requesting the page list can itself consume a reader's quota.
-    suffixes = {}
     if m["source"] != "jm":
-        try:
-            for path in folder.iterdir():
-                suffix = re.search(r" \[[0-9a-f]{16}\]\.cbz$", path.name)
-                if suffix:
-                    suffixes[suffix.group()] = path
-        except FileNotFoundError:
-            pass
+        paths, _ = chapter_files(folder)
     results = []
     for row in chapters:
         require(isinstance(row, dict))
@@ -138,7 +192,7 @@ def chapter_status(m):
         if m["source"] == "jm":
             out = folder / f"{row['number']:02d}.cbz"
         else:
-            out = suffixes.get(chapter_suffix(key))
+            out = paths.get(key[:16])
         stage = STAGE / key
         state = "missing"
         if out is not None and (out.exists() or out.is_symlink()):
@@ -477,7 +531,7 @@ def series_dto(s, detail=False):
     return out
 
 
-def book_dto(b):
+def book_dto(b, ordinals=None):
     require(isinstance(b, dict))
     media = b.get("media") if isinstance(b.get("media"), dict) else {}
     progress = b.get("readProgress")
@@ -505,6 +559,14 @@ def book_dto(b):
     )
     if isinstance(b.get("metadata"), dict) and b["metadata"].get("number") is not None:
         out["sourceNumber"] = b["metadata"]["number"]
+    name = b.get("name")
+    if ordinals and name in ordinals:
+        number = ordinals[name]
+        out.update(archiveName=name, archiveNumber=number, sourceNumber=number)
+        # Older clients treat a numeric title as the source ordinal even
+        # for extras or series that start at a later episode.
+        if name.isdecimal() and int(name) != number:
+            out["name"] = f"第{number}章 · {name}"
     return out
 
 
@@ -548,10 +610,13 @@ def finish(d, m):
             )
         target(m)
         tmp.chmod(0o644)
-        try:
-            os.link(tmp, out)  # no partial output and no clobber
-        except FileExistsError:
-            require(out.is_file() and not out.is_symlink())
+        # The transfer lock serializes reservations. Write the mapping first:
+        # a crash before link leaves a missing file, never a false positive.
+        if m["source"] != "jm":
+            rows = read_chapters(out.parent)
+            rows[key[:16]] = dict(name=out.name, number=m["number"])
+            save_chapters(out.parent, rows)
+        os.link(tmp, out)  # no partial output and no clobber
         try:
             save_cover(d, out.parent)
             os.utime(out.parent, None)
@@ -898,9 +963,13 @@ def route(path, b):
         if isinstance(books, dict):
             books = books.get("content")
         require(isinstance(books, list))
+        info = series_dto(series, True)
+        dest = info.get("destination")
+        rows = read_chapters(target(dest)) if dest else {}
+        ordinals = {v["name"][:-4]: v["number"] for v in rows.values()}
         return {
-            "series": series_dto(series, True),
-            "books": [book_dto(x) for x in books],
+            "series": info,
+            "books": [book_dto(x, ordinals) for x in books],
         }
     match = re.fullmatch(r"/library/series/([A-Za-z0-9_-]{1,64})/thumbnail", path)
     if match:

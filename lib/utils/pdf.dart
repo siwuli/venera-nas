@@ -42,28 +42,20 @@ Future<void> _createPdfFromComic({
     });
   }
 
-  if (!multiChapters) {
-    var files = Directory(baseDir).listSync();
+  for (final chapter in multiChapters ? comic.downloadedChapters : ['']) {
+    final file = await comic.archiveFor(baseDir, chapter);
+    if (file != null) {
+      final pages = await offlineImages(file, cachePath);
+      images.addAll(pages.map((e) => e.path));
+      continue;
+    }
+    final path = multiChapters
+        ? FilePath.join(baseDir, LocalManager.getChapterDirectoryName(chapter))
+        : baseDir;
+    final files = Directory(path).listSync();
     reorderFiles(files);
-
     for (var file in files) {
       images.add(file.path);
-    }
-  } else {
-    for (var chapter in comic.downloadedChapters) {
-      if (comic.isLibraryCopy) {
-        final file = await OfflineLayout.lookup(baseDir, comic.id, chapter);
-        if (file != null) {
-          final pages = await offlineImages(file, cachePath);
-          images.addAll(pages.map((e) => e.path));
-          continue;
-        }
-      }
-      var files = Directory(FilePath.join(baseDir, chapter)).listSync();
-      reorderFiles(files);
-      for (var file in files) {
-        images.add(file.path);
-      }
     }
   }
 

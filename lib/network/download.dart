@@ -4,6 +4,7 @@ import 'source_failure.dart';
 import 'bridge_transfer.dart';
 import 'library_offline.dart';
 import 'offline_layout.dart';
+import 'nas_paths.dart';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_qjs/flutter_qjs.dart' show JSInvokable;
@@ -110,6 +111,14 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
 
   String? comicTitle;
 
+  // Persist the layout choice so pre-upgrade queues keep their existing
+  // zero-based image files and saved page offsets.
+  bool _archives = true;
+  String get _owner => offlineSeriesId('source-${comicType.value}', comicId);
+  Directory _stage(String ep) => Directory(
+    FilePath.join(App.dataPath, 'source-staging', _owner, offlineChapterId(ep)),
+  );
+
   ImagesDownloadTask({
     required this.source,
     required this.comicId,
@@ -123,6 +132,11 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
     pause();
     LocalManager().removeTask(this);
     var local = LocalManager().find(id, comicType);
+    if (_archives && _images != null) {
+      for (final ep in _images!.keys) {
+        _stage(ep).deleteIgnoreError(recursive: true);
+      }
+    }
     if (path != null) {
       if (local == null) {
         Future.sync(() async {
@@ -142,6 +156,7 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
       } else if (chapters != null) {
         for (var c in chapters!) {
           if (local.downloadedChapters.contains(c)) continue;
+          if (_archives) continue;
           var dir = Directory(
             FilePath.join(path!, LocalManager.getChapterDirectoryName(c)),
           );
@@ -229,7 +244,9 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
         }
       }
       Directory saveTo;
-      if (comic!.chapters != null) {
+      if (_archives) {
+        saveTo = _stage(_images!.keys.elementAt(_chapter));
+      } else if (comic!.chapters != null) {
         saveTo = Directory(
           FilePath.join(
             path!,
@@ -312,7 +329,9 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
         var dir = await LocalManager().findValidDirectory(
           comicId,
           comicType,
-          comic!.title,
+          _archives
+              ? seriesFolder(source.key, comicId, comic!.title)
+              : comic!.title,
         );
         if (!(await dir.exists())) {
           await dir.create();
@@ -375,11 +394,39 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
       return;
     }
     _images ??= {};
+    final layout = _archives
+        ? await OfflineLayout.source(Directory(path!), _owner)
+        : null;
+    final titles = comic!.chapters?.allChapters;
+    final ordinals = {for (final e in all.indexed) e.$2: e.$1 + 1};
     // Fetch a single chapter only when its download is about to start.
     // Never automatically retry requests that can consume chapter quota.
     while (_chapter < wanted.length) {
       if (!_isRunning) return;
       final ep = wanted[_chapter];
+      final ordinal = ordinals[ep]!;
+      final chapterTitle = titles?[ep] ?? comic!.title;
+      final output = await layout?.target(
+        offlineChapterId(ep),
+        chapterStem(source.key, ordinal, chapterTitle),
+        prepared: true,
+      );
+      if (output != null) {
+        if (await chapterPacked(output)) {
+          _images!.putIfAbsent(ep, () => []);
+          _index = 0;
+          _chapter++;
+          await _stage(ep).deleteIgnoreError(recursive: true);
+          await LocalManager().saveCurrentDownloadingTasks();
+          continue;
+        }
+        final stage = _stage(ep);
+        if (!await stage.exists()) {
+          await stage.create(recursive: true);
+          _index = 0;
+        }
+      }
+      if (!_isRunning) return;
       if (!_images!.containsKey(ep)) {
         _message = '正在获取章节 · ${_chapter + 1}/${wanted.length}';
         notifyListeners();
@@ -419,6 +466,18 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
         _message = "$_downloadedCount/$_totalCount";
         await LocalManager().saveCurrentDownloadingTasks();
       }
+      if (output != null) {
+        if (!_isRunning) return;
+        _message = '正在保存 ${output.name}';
+        notifyListeners();
+        await saveOfflineArchive(
+          _stage(ep),
+          output,
+          images.length,
+          info: (series: comic!.title, chapter: chapterTitle, number: ordinal),
+        );
+        await _stage(ep).deleteIgnoreError(recursive: true);
+      }
       _index = 0;
       _chapter++;
       await LocalManager().saveCurrentDownloadingTasks();
@@ -453,6 +512,7 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
   Map<String, dynamic> toJson() {
     return {
       "type": "ImagesDownloadTask",
+      "archives": _archives,
       "source": source.key,
       "comicId": comicId,
       "comic": comic?.toJson(),
@@ -490,6 +550,7 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
             : ComicDetails.fromJson(json["comic"]),
         chapters: ListOrNull.from(json["chapters"]),
       )
+      .._archives = json["archives"] == true
       ..path = json["path"]
       .._cover = json["cover"]
       .._images = images
@@ -607,7 +668,13 @@ class _ImageDownloadWrapper {
         lastBytes = p.currentBytes;
         if (p.imageBytes != null) {
           var fileType = detectFileType(p.imageBytes!);
-          var file = saveTo.joinFile("$index${fileType.ext}");
+          if (task._archives &&
+              (!fileType.mime.startsWith('image/') ||
+                  p.imageBytes!.length > 48 * 1024 * 1024)) {
+            throw '章节图片无效或超过 48 MiB';
+          }
+          final page = task._archives ? index + 1 : index;
+          var file = saveTo.joinFile("$page${fileType.ext}");
           await file.writeAsBytes(p.imageBytes!);
           isComplete = true;
           for (var c in completers) {

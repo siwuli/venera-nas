@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'package:archive/archive.dart';
+import 'package:venera/network/nas_paths.dart';
 import 'package:path/path.dart' as p;
 import 'package:venera/network/offline_layout.dart';
 import 'dart:typed_data';
@@ -188,6 +190,42 @@ Future<void> main() async {
     check(
       server.peak == 16 && parallel.dest.listSync().length == 20,
       'use the configured 16 concurrent requests',
+    );
+    final sourceDir = await Directory(p.join(dir.path, 'source')).create();
+    final owner = offlineSeriesId('source-1', 'comic');
+    final local = await OfflineLayout.source(sourceDir, owner);
+    final key = offlineChapterId('episode');
+    final title = chapterStem('demo', 12, '01');
+    final localBook = await local.target(key, title, prepared: true);
+    await saveOfflineArchive(
+      task.dest,
+      localBook,
+      3,
+      info: (series: 'A & B', chapter: '01', number: 12),
+    );
+    final reopened = await OfflineLayout.source(sourceDir, owner);
+    final target = await reopened.target(key, 'changed', prepared: true);
+    final xml = utf8.decode(
+      ZipDecoder()
+          .decodeBytes(await target.readAsBytes())
+          .findFile('ComicInfo.xml')!
+          .content,
+    );
+    check(
+      await chapterPacked(target) &&
+          p.basename(target.path) == '01.cbz' &&
+          (await offlineImages(target, dir.path)).length == 3 &&
+          xml.contains('<Number>12</Number>') &&
+          xml.contains('A &amp; B') &&
+          (await OfflineLayout.lookup(sourceDir.path, owner, key))?.path ==
+              target.path,
+      'source to phone preserves CBZ name, ID and ComicInfo ordinal after restart',
+    );
+    check(
+      chapterStem('demo', 5, '第180话.cbz') == '第180话' &&
+          chapterStem('demo', 5, '../a:b') == '_a_b' &&
+          chapterStem('jm', 5, 'other') == '05',
+      'portable Bridge and local stems',
     );
     final b1 = book('b1', 1);
     final catalog = offlineChapters([b1, item], {task.key: 'old'}, {

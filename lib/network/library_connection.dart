@@ -8,6 +8,10 @@ import 'package:xml/xml.dart';
 import 'library_bytes.dart';
 import 'library_models.dart';
 
+final davChapterRecord = RegExp(
+  r'^\.venera-([0-9a-f]{16})-([0-9a-f]{16})\.json$',
+);
+
 class LibraryConnection {
   final Map<String, String> data;
   bool indexed = false;
@@ -526,7 +530,11 @@ class LibraryConnection {
       _davNames(_davDirectory(relative), allowMissing: true);
 
   Future<Set<String>> _davNames(String dir, {bool allowMissing = false}) async {
-    final entries = await _davList(dir, allowMissing: allowMissing);
+    final entries = await _davList(
+      dir,
+      allowMissing: allowMissing,
+      records: true,
+    );
     return entries.where((e) => !e.directory).map((e) => e.name).toSet();
   }
 
@@ -536,6 +544,7 @@ class LibraryConnection {
   Future<List<({String name, bool directory})>> _davList(
     String dir, {
     bool allowMissing = false,
+    bool records = false,
   }) async {
     final res = await request(
       'PROPFIND',
@@ -570,7 +579,10 @@ class LibraryConnection {
       listed = true;
       if (parts.length != parent.length + 1) continue;
       final name = parts.last;
-      if (name.startsWith('.') || name.contains('/') || name.contains('\\')) {
+      if ((name.startsWith('.') &&
+              !(records && davChapterRecord.hasMatch(name))) ||
+          name.contains('/') ||
+          name.contains('\\')) {
         continue;
       }
       final directory =
@@ -617,7 +629,9 @@ class LibraryConnection {
     String contentType = 'application/zip',
   }) async {
     if (name.isEmpty ||
-        name.startsWith('.') ||
+        (name.startsWith('.') &&
+            !(contentType == 'application/json' &&
+                davChapterRecord.hasMatch(name))) ||
         name.contains('/') ||
         name.contains(r'\')) {
       throw 'WebDAV 文件名不合法';

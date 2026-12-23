@@ -27,3 +27,21 @@ String seriesFolder(String source, String id, String title) {
   }
   return libraryFolder(title);
 }
+
+/// Match Bridge's portable chapter stem, including reserved device names.
+String chapterStem(String source, int number, String title) {
+  if (source == 'jm') return number.toString().padLeft(2, '0');
+  final raw = title
+      .replaceFirst(RegExp(r'\.cbz$', caseSensitive: false), '')
+      .replaceAll(RegExp(r'[/\\:\x00-\x1f*?"<>|]'), '_')
+      .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
+  final stem = String.fromCharCodes(raw.runes.take(44));
+  if (stem.isEmpty) return '章节';
+  if (RegExp(
+    r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+    caseSensitive: false,
+  ).hasMatch(stem)) {
+    return '_$stem';
+  }
+  return stem;
+}

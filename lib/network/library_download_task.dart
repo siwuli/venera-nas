@@ -161,7 +161,14 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
         if (!packed) {
           message = '正在保存 ${output.name}';
           notifyListeners();
-          await saveOfflineArchive(writer.dest, output, book.pages);
+          await saveOfflineArchive(
+            writer.dest,
+            output,
+            book.pages,
+            info: book.number > 0
+                ? (series: title, chapter: book.nameLabel, number: book.number)
+                : null,
+          );
           check();
         }
         final current = manager.find(id, comicType);

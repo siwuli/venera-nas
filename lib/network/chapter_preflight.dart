@@ -29,16 +29,93 @@ class ChapterPreflight {
 
   final _batch = <String, ({String key, String state})>{};
   final _age = Stopwatch();
-  Set<String>? _davNames;
+  final _destinations = <String, String>{};
 
   String tag(String ep) => sha256
       .convert(utf8.encode(jsonEncode([source, id, ep])))
       .toString()
       .substring(0, 16);
 
-  String filename(String ep, int number, String title) => source == 'jm'
-      ? '${number.toString().padLeft(2, "0")}.cbz'
-      : '${number.toString().padLeft(5, "0")} ${libraryFolder(title)} [${tag(ep)}].cbz';
+  String filename(String ep, int number, String title) =>
+      _destinations[ep] ?? '${chapterStem(source, number, title)}.cbz';
+
+  // WebDAV has no transaction or shared writable index. Publish immutable
+  // hidden reservations, and count only tags whose corresponding CBZ exists.
+  static String _fileId(String name) => sha256
+      .convert(utf8.encode(name.toLowerCase()))
+      .toString()
+      .substring(0, 16);
+  static Map<String, String> _owners(Set<String> files) {
+    final owners = <String, String>{};
+    for (final f in files) {
+      final match = davChapterRecord.firstMatch(f);
+      if (match == null) continue;
+      final prior = owners[match[2]];
+      if (prior != null && prior != match[1]) throw 'WebDAV 章节索引冲突，已停止申请图片';
+      owners[match[2]!] = match[1]!;
+    }
+    return owners;
+  }
+
+  Future<bool> _davPresent(
+    String ep,
+    int number,
+    String title,
+    void Function() check,
+  ) async {
+    final initial = filename(ep, number, title);
+    if (source == 'jm') return server.davBookExists(davDirectory, initial);
+    final hash = tag(ep);
+    final old =
+        '${number.toString().padLeft(5, "0")} ${libraryFolder(title)} [$hash].cbz';
+    if (await server.davBookExists(davDirectory, old)) return true;
+    check();
+    final files = await server.davBookNames(davDirectory);
+    check();
+    final owners = _owners(files);
+    final present = files
+        .where((f) => f.toLowerCase().endsWith('.cbz'))
+        .map((f) => f.toLowerCase())
+        .toSet();
+    if (present.any(
+      (f) => f.endsWith(' [$hash].cbz') || owners[_fileId(f)] == hash,
+    )) {
+      return true;
+    }
+    final stem = chapterStem(source, number, title);
+    for (var i = 1; i <= 999; i++) {
+      final name = i == 1 ? initial : '$stem ($i).cbz';
+      final id = _fileId(name);
+      final owner = owners[id];
+      if (present.contains(name.toLowerCase()) ||
+          (owner != null && owner != hash)) {
+        continue;
+      }
+      if (await server.davBookExists(davDirectory, name)) {
+        if (owner == hash) return true;
+        throw 'WebDAV 文件列表有变化，请刷新后重试';
+      }
+      check();
+      if (owner == null) {
+        final record = '.venera-$hash-$id.json';
+        await server.putBook(
+          davDirectory,
+          record,
+          Stream.value(
+            utf8.encode(jsonEncode({'name': name, 'number': number})),
+          ),
+          contentType: 'application/json',
+        );
+        check();
+        final updated = await server.davBookNames(davDirectory);
+        if (_owners(updated)[id] != hash) throw 'WebDAV 无法保存查重记录，未申请图片';
+        if (updated.contains(name)) return true;
+      }
+      _destinations[ep] = name;
+      return false;
+    }
+    throw '同名章节过多';
+  }
 
   // NAS 4/5 uses Python json.dumps(..., ensure_ascii=False), including
   // a space after commas. Titles and chapter numbers are not part of the key.
@@ -123,6 +200,13 @@ class ChapterPreflight {
         .map((e) => e.replaceFirst(RegExp(r'\.cbz$', caseSensitive: false), ''))
         .toSet();
     final suffixes = <String>{};
+    if (!server.bridge) {
+      final owners = _owners(files);
+      for (final file in files.where((s) => s.toLowerCase().endsWith('.cbz'))) {
+        final tag = owners[_fileId(file)];
+        if (tag != null) suffixes.add(tag);
+      }
+    }
     for (final name in names) {
       final suffix = RegExp(r'\[([0-9a-f]{16})\]$').firstMatch(name);
       if (suffix != null) suffixes.add(suffix[1]!);
@@ -154,18 +238,10 @@ class ChapterPreflight {
     final chapter = chapters[index];
     final ep = chapter.ep;
     if (!server.bridge) {
-      final file = filename(ep, chapter.number, title);
-      final exact = await server.davBookExists(davDirectory, file);
+      final present = await _davPresent(ep, chapter.number, title, check);
       check();
-      if (!exact && source != 'jm') {
-        // A chapter may have been renamed or renumbered since the last run.
-        _davNames ??= await server.davBookNames(davDirectory);
-        check();
-      }
-      final hash = tag(ep);
-      if (exact ||
-          (_davNames?.any((s) => s.endsWith(' [$hash].cbz')) ?? false)) {
-        skipped(hash);
+      if (present) {
+        skipped(tag(ep));
         return null;
       }
     } else if (!server.chapterStatus) {

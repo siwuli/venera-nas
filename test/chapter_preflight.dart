@@ -294,9 +294,39 @@ Future<void> main() async {
   });
   final one = plan(dav, 1);
   var code = 200;
+  final records = <String>{};
+  bool clean = false;
   http.listen((r) async {
     await r.drain<void>();
-    if (r.method == 'HEAD') {
+    if (clean) {
+      final name = r.uri.pathSegments.last;
+      switch (r.method) {
+        case 'HEAD':
+          r.response.statusCode = records.contains(name) ? 200 : 404;
+        case 'PROPFIND':
+          r.response.statusCode = 207;
+          r.response.write(
+            '<multistatus xmlns="DAV:"><response><href>/dav/Books/Series/</href></response>',
+          );
+          for (final f in records) {
+            r.response.write(
+              '<response><href>/dav/Books/Series/${Uri.encodeComponent(f)}</href></response>',
+            );
+          }
+          r.response.write('</multistatus>');
+        case 'MKCOL':
+          r.response.statusCode = 405;
+        case 'PUT':
+          r.response.statusCode = 201;
+        case 'MOVE':
+          records.add(
+            Uri.parse(r.headers.value('Destination')!).pathSegments.last,
+          );
+          r.response.statusCode = 201;
+        default:
+          r.response.statusCode = 500;
+      }
+    } else if (r.method == 'HEAD') {
       r.response.statusCode = code;
     } else if (r.method == 'PROPFIND') {
       r.response.statusCode = 207;
@@ -327,6 +357,38 @@ Future<void> main() async {
       failed = true;
     }
     check(failed && calls.isEmpty, 'WebDAV server error stops before source');
+    clean = true;
+    final transfer = plan(dav, 2);
+    int loaded = 0;
+    Future<void> receive(ChapterPreflight t, int i, String title) async {
+      final result = await t.loadIfMissing(
+        i,
+        title,
+        check: () {},
+        waiting: (_) {},
+        skipped: (_) {},
+        load: () async => ++loaded,
+      );
+      if (result != null) {
+        records.add(t.filename(t.chapters[i].ep, i + 1, title));
+      }
+    }
+
+    await receive(transfer, 0, '第180话');
+    await receive(transfer, 1, '第180话');
+    await receive(plan(dav, 2), 0, 'new title');
+    check(
+      loaded == 2 &&
+          records.contains('第180话.cbz') &&
+          records.contains('第180话 (2).cbz') &&
+          (await plan(dav, 2).snapshot()).length == 2,
+      'WebDAV clean title, duplicate title and resume',
+    );
+    records.remove('第180话.cbz');
+    check(
+      (await plan(dav, 2).snapshot()).keys.single == 'ep1',
+      'WebDAV missing CBZ is not a completed record',
+    );
   } finally {
     dav.close();
     await http.close(force: true);

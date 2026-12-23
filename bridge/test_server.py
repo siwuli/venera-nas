@@ -197,6 +197,44 @@ class TestBridge(unittest.TestCase):
         self.assertEqual([r["state"] for r in rows], ["missing", "done"])
         self.assertEqual(self.begin(number=8)["state"], "done")
 
+    def test_title_archives_preserve_order_and_identity(self):
+        key = self.begin(chapter="01", number=12)["key"]
+        self.save_pages_and_finish(key)
+        output = self.series_dir / "01.cbz"
+        self.assertTrue(output.is_file())
+        self.assertEqual(self.probe()[0]["state"], "done")
+        self.assertEqual(self.begin(chapter="renamed", number=99)["state"], "done")
+        rows = self.b.read_chapters(self.series_dir)
+        self.assertEqual(rows[key[:16]], {"name": "01.cbz", "number": 12})
+        dto = self.b.book_dto(dict(name="01",number=1), {"01":12})
+        self.assertEqual((dto["archiveName"],dto["archiveNumber"]), ("01",12))
+        second = self.begin(ep="another", chapter="01", number=13)["key"]
+        self.save_pages_and_finish(second)
+        self.assertTrue((self.series_dir / "01 (2).cbz").is_file())
+        output.unlink()
+        self.assertEqual(self.probe()[0]["state"], "missing")
+        self.assertEqual(self.probe(chapters=[dict(ep="another", number=13)])[0]["state"], "done")
+
+    def test_unrelated_file_is_not_a_download(self):
+        self.series_dir.mkdir(parents=True)
+        foreign = self.series_dir / "Start.cbz"
+        foreign.write_bytes(b"foreign")
+        self.assertEqual(self.probe()[0]["state"], "missing")
+        self.save_pages_and_finish(self.begin()["key"])
+        self.assertEqual(foreign.read_bytes(), b"foreign")
+        self.assertTrue((self.series_dir / "Start (2).cbz").exists())
+
+    def test_legacy_tag_and_invalid_index(self):
+        self.series_dir.mkdir(parents=True)
+        key = self.b.chapter_key(self.m)
+        legacy = self.series_dir / ("00001 Start" + self.b.chapter_suffix(key))
+        legacy.write_bytes(b"existing")
+        self.assertEqual(self.probe()[0]["state"], "done")
+        self.assertEqual(self.begin()["state"], "done")
+        self.b.save_chapters(self.series_dir, {key[:16]:dict(name="../x.cbz",number=1)})
+        with self.assertRaises(ValueError):
+            self.probe()
+
     def test_preflight_jm_and_invalid_targets(self):
         self.series_dir.mkdir(parents=True)
         (self.series_dir / "05.cbz").write_bytes(b"existing")
@@ -496,6 +534,9 @@ class TestBridge(unittest.TestCase):
         key = self.begin()["key"]
         _, out = self.b.book(self.m)
         out.parent.mkdir(parents=True)
+        # The other writer has published a matching chapter, not just a
+        # different chapter that happens to share the same title.
+        self.b.save_chapters(out.parent, {key[:16]: dict(name=out.name, number=1)})
         out.write_bytes(b"external")
         self.assertEqual(self.begin()["state"], "done")
         self.assertFalse((self.b.STAGE / key).exists())

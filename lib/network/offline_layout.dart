@@ -116,6 +116,17 @@ class OfflineLayout {
     await file.writeAsBytes(utf8.encode(data), flush: true);
   }
 
+  static Future<OfflineLayout> source(Directory base, String id) async {
+    if (await _kind(base.path) != FileSystemEntityType.directory) {
+      throw '本地漫画目录不可用';
+    }
+    final saved = await _read(base.path, id);
+    if (saved == null && await File(p.join(base.path, marker)).exists()) {
+      throw '本地目录已用于另一部漫画';
+    }
+    return OfflineLayout._(base, p.basename(base.path), id, saved ?? {});
+  }
+
   static Future<OfflineLayout> open(
     String root,
     LibrarySeries series,
@@ -224,16 +235,25 @@ class OfflineLayout {
     if (await folder.list(followLinks: false).isEmpty) await folder.delete();
   }
 
-  Future<File> target(String key, String title) async {
+  Future<File> target(String key, String title, {bool prepared = false}) async {
     final saved = files[key];
     if (saved != null) {
       final file = File(p.join(base.path, saved));
       if (await FileSystemEntity.isLink(file.path)) throw '无效的离线文件';
       return file;
     }
-    final stem = _safe(
-      title.replaceFirst(RegExp(r'\.cbz$', caseSensitive: false), ''),
-    );
+    final stem = prepared
+        ? title
+        : _safe(
+            title.replaceFirst(RegExp(r'\.cbz$', caseSensitive: false), ''),
+          );
+    if (stem.isEmpty ||
+        stem.startsWith('.') ||
+        stem.contains('/') ||
+        stem.contains(r'\') ||
+        stem.contains(':')) {
+      throw '章节名称无效';
+    }
     final names = files.values.map((n) => n.toLowerCase()).toSet();
     for (var n = 1; n <= 999; n++) {
       final name = n == 1 ? '$stem.cbz' : '$stem ($n).cbz';
@@ -250,13 +270,27 @@ class OfflineLayout {
   }
 }
 
-Future<void> saveOfflineArchive(Directory pages, File output, int count) {
-  if (documentPath(output.path)) return packChapter(pages, output, count);
-  return Isolate.run(() => packChapter(pages, output, count));
+typedef ArchiveInfo = ({String series, String chapter, int number});
+
+Future<void> saveOfflineArchive(
+  Directory pages,
+  File output,
+  int count, {
+  ArchiveInfo? info,
+}) {
+  if (documentPath(output.path)) {
+    return packChapter(pages, output, count, info: info);
+  }
+  return Isolate.run(() => packChapter(pages, output, count, info: info));
 }
 
 /// Convert a completed directory to an uncompressed ZIP without re-encoding images.
-Future<void> packChapter(Directory pages, File output, int count) async {
+Future<void> packChapter(
+  Directory pages,
+  File output,
+  int count, {
+  ArchiveInfo? info,
+}) async {
   final entries = <int, File>{};
   await for (final f in pages.list(followLinks: false)) {
     if (f is! File ||
@@ -284,6 +318,17 @@ Future<void> packChapter(Directory pages, File output, int count) async {
       yield (
         '${i.toString().padLeft(5, '0')}${p.extension(image.path)}',
         await image.readAsBytes(),
+      );
+    }
+    if (info != null) {
+      String xml(String text) => const HtmlEscape().convert(
+        text.replaceAll(RegExp(r'[\x00-\x1f]'), ' '),
+      );
+      yield (
+        'ComicInfo.xml',
+        utf8.encode(
+          '<ComicInfo><Title>${xml(info.chapter)}</Title><Series>${xml(info.series)}</Series><Number>${info.number}</Number><PageCount>$count</PageCount></ComicInfo>',
+        ),
       );
     }
   }

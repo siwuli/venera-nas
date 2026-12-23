@@ -11,6 +11,7 @@ import 'package:venera/foundation/favorites.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/network/download.dart';
 import 'package:venera/network/offline_layout.dart';
+import 'package:venera/network/library_offline.dart';
 import 'package:venera/pages/reader/reader.dart';
 import 'package:venera/utils/io.dart';
 
@@ -80,6 +81,16 @@ class LocalComic with HistoryMixin implements Comic {
   bool get isLibraryCopy =>
       comicType == ComicType.local &&
       RegExp(r'^offline-[a-f0-9]{64}$').hasMatch(id);
+
+  Future<File?> archiveFor(String base, String ep) async {
+    if (isLibraryCopy) return OfflineLayout.lookup(base, id, ep);
+    if (comicType == ComicType.local) return null;
+    return OfflineLayout.lookup(
+      base,
+      offlineSeriesId('source-${comicType.value}', id),
+      offlineChapterId(ep),
+    );
+  }
 
   String resolveDirectory(String root) =>
       !isLibraryCopy && (directory.contains('/') || directory.contains('\\'))
@@ -427,21 +438,17 @@ class LocalManager with ChangeNotifier {
     }
     var comic = find(id, type) ?? (throw "Comic Not Found");
     var directory = Directory(comic.baseDir);
+    var cid = !comic.hasChapters
+        ? ''
+        : ep is int
+        ? comic.chapters!.ids.elementAt(ep - 1)
+        : (ep as String);
+    final archive = await comic.archiveFor(comic.baseDir, cid);
+    if (archive != null) {
+      final pages = await offlineImages(archive, App.cachePath);
+      return pages.map((f) => 'file://${f.path}').toList();
+    }
     if (comic.hasChapters) {
-      var cid = ep is int
-          ? comic.chapters!.ids.elementAt(ep - 1)
-          : (ep as String);
-      if (comic.isLibraryCopy) {
-        final archive = await OfflineLayout.lookup(
-          comic.baseDir,
-          comic.id,
-          cid,
-        );
-        if (archive != null) {
-          final pages = await offlineImages(archive, App.cachePath);
-          return pages.map((f) => 'file://${f.path}').toList();
-        }
-      }
       cid = getChapterDirectoryName(cid);
       directory = Directory(FilePath.join(directory.path, cid));
     }
@@ -692,10 +699,10 @@ class LocalManager with ChangeNotifier {
     }
     var shouldRemovedDirs = <Directory>[];
     for (var chapter in chapters) {
-      if (c.isLibraryCopy) {
+      if (c.isLibraryCopy || c.comicType != ComicType.local) {
         if (!c.downloadedChapters.contains(chapter)) continue;
         try {
-          final file = await OfflineLayout.lookup(c.baseDir, c.id, chapter);
+          final file = await c.archiveFor(c.baseDir, chapter);
           if (file != null) {
             await file.deleteIgnoreError();
             continue;

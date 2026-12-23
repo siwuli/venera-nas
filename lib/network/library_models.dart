@@ -97,7 +97,7 @@ class LibraryBook {
         );
     return LibraryBook(
       id: '${j['id'] ?? ''}',
-      name: '${j['name'] ?? ''}'.trim(),
+      name: '${j['archiveName'] ?? j['name'] ?? ''}'.trim(),
       number: sourceChapterNumber(j),
       pages: _toInt(m['pagesCount']),
       page: p['page'] is num ? (p['page'] as num).toInt() : null,
@@ -119,7 +119,7 @@ class LibraryBook {
   factory LibraryBook.fromCache(Map entry) => LibraryBook.fromJson({
     'id': entry['id'],
     'name': entry['name'],
-    'number': entry['number'],
+    'archiveNumber': entry['number'],
     'media': {'pagesCount': entry['pages']},
     'readProgress': {
       'page': entry['page'],
@@ -164,7 +164,16 @@ int sourceChapterNumber(Map<String, dynamic> book) {
   final meta = book['metadata'];
   final explicit =
       book['sourceNumber'] ?? (meta is Map ? meta['number'] : null);
-  final raw = file?.group(1) ?? explicit ?? book['number'];
+  // A managed chapter can be titled "01" or "42.5" even when it is
+  // episode 12. Prefer the verified Bridge index or imported ComicInfo.
+  final imported =
+      meta is Map && meta['title'] == book['name'] && meta['number'] != null;
+  final raw =
+      book['archiveNumber'] ??
+      (imported ? meta['number'] : null) ??
+      file?.group(1) ??
+      explicit ??
+      book['number'];
   // Decimal specials (e.g. 2.5) must not mark chapter 2 as downloaded.
   final number = num.tryParse('$raw');
   if (number == null || !number.isFinite || number <= 0 || number % 1 != 0) {
