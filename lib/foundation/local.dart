@@ -16,9 +16,7 @@ import 'package:venera/pages/reader/reader.dart';
 import 'package:venera/utils/io.dart';
 
 import 'app.dart';
-import 'json_store.dart';
 import 'history.dart';
-import 'storage_path.dart';
 
 class LocalComic with HistoryMixin implements Comic {
   @override
@@ -202,144 +200,37 @@ class LocalManager with ChangeNotifier {
 
   Directory get directory => Directory(path);
 
-  bool _switching = false;
-  bool previousUnavailable = false;
+  void _checkNoMedia() {
+    if (App.isAndroid) {
+      var file = File(FilePath.join(path, '.nomedia'));
+      if (!file.existsSync()) {
+        file.createSync();
+      }
+    }
+  }
 
-  Future<void> _checkNoMedia() async {
-    if (!App.isAndroid) return;
+  // return error message if failed
+  Future<String?> setNewPath(String newPath) async {
+    var newDir = Directory(newPath);
+    if (!await newDir.exists()) {
+      return "Directory does not exist";
+    }
+    if (!await newDir.list().isEmpty) {
+      return "Directory is not empty";
+    }
     try {
-      final file = File(FilePath.join(path, '.nomedia'));
-      if (!await file.exists()) await file.create();
-    } catch (e) {
-      Log.error('Storage', '无法隐藏相册缩略图：$e');
-    }
-  }
-
-  Future<List<String>> cardPaths() async {
-    final roots = await getExternalStorageDirectories() ?? [];
-    return secondaryStorage(
-      roots.map((e) => e.path).toList(),
-      App.externalStoragePath,
-    );
-  }
-
-  String? physicalPath(String value) {
-    if (!App.isAndroid || !documentPath(value)) return value;
-    final external = App.externalStoragePath;
-    final primary = external?.split('/Android/data/').first;
-    return documentMount(value, primary);
-  }
-
-  Future<void> checkWritable([Directory? selected]) async {
-    if (_switching && selected == null) throw '正在切换存储目录，请稍后继续';
-    final value = selected?.path ?? path;
-    final target = selected == null || selected is! AndroidDirectory
-        ? await _openDirectory(value)
-        : selected;
-    if (!await target.exists()) throw '目录不可访问，请检查 TF 卡或重新授权';
-    if (target is AndroidDirectory) {
-      // App-owned TF paths are ordinary files and use the full file/read-back
-      // test below. Third-party SAF trees need their own directory operations.
-      final probe = await target.createTemp('.venera-write-test-');
-      try {
-        if (!await probe.exists()) throw '目录写入后无法重新打开';
-      } finally {
-        await probe.delete();
-      }
-      return;
-    }
-    await checkStorage(target);
-  }
-
-  Future<Directory> _openDirectory(String value) async {
-    if (!documentPath(value)) return Directory(value);
-    final result = await AndroidDirectory.fromPath(value);
-    if (result == null) {
-      throw '系统未授予该目录权限，请重新选择或使用 TF 卡应用目录';
-    }
-    return result;
-  }
-
-  Future<String?> setNewPath(
-    String newPath, {
-    Directory? picked,
-    bool create = false,
-  }) async {
-    if (_switching) return '正在切换存储目录';
-    final tasks = downloadingTasks.where((t) => t is! NasTask).toList();
-    if (tasks.any((t) => !t.isPaused)) return '请先暂停本地下载，再切换存储目录';
-    _switching = true;
-    previousUnavailable = false;
-    final old = path;
-    try {
-      final dest = picked != null && picked.path == newPath
-          ? picked
-          : await _openDirectory(newPath);
-      if (create && dest is! AndroidDirectory && !await dest.exists()) {
-        await dest.create(recursive: true);
-      }
-      await checkWritable(dest);
-      // Reopening by path proves this works for later downloads and restarts.
-      final reopened = await _openDirectory(newPath);
-      if (!await reopened.exists()) throw '目录写入后无法重新打开';
-
-      final before = physicalPath(old) ?? old;
-      final after = physicalPath(newPath) ?? newPath;
-      final same = before == after;
-      if (!same &&
-          (after.startsWith('$before/') || before.startsWith('$after/'))) {
-        throw '请勿选择原目录的父目录或子目录';
-      }
-
-      Directory? source;
-      try {
-        final opened = await _openDirectory(old);
-        if (await opened.exists()) source = opened;
-      } catch (e) {
-        Log.error('Storage', '原目录暂不可用，旧文件未复制：$e');
-      }
-      final available = source != null;
-      if (!same && source != null) {
-        for (final task in tasks) {
-          await task.waitForStorageIdle();
-        }
-        final folders = <String>{
-          for (final row in _db.select('SELECT directory FROM comics'))
-            if (safeRelativeStoragePath(row[0] as String)) row[0] as String,
-          for (final task in tasks)
-            if (relativeStoragePath(old, task.localFolder)
-                case final String value)
-              value,
-        };
-        await copyLocalFolders(source, reopened, folders);
-      }
-
-      if (tasks.any((t) => !t.isPaused)) throw '本地任务已开始，请暂停后重试';
-      final save = File(FilePath.join(App.dataPath, 'local_path'));
-      if (!same) await writeSnapshot(File('${save.path}.previous'), old);
-      await writeSnapshot(save, newPath);
-      path = newPath;
-      previousUnavailable = !available && !same;
-      for (final task in tasks) {
-        task.changeStorage(old, newPath);
-      }
-      try {
-        await saveCurrentDownloadingTasks();
-      } catch (e, s) {
-        // The selected path has already been committed. The queue will still
-        // be repaired on its next save; report this without pretending the
-        // directory switch itself failed.
-        Log.error('Storage', '目录已切换，但保存下载队列失败：$e', s);
-      }
-      await _checkNoMedia();
-      notifyListeners();
-      return null;
+      await copyDirectoryIsolate(directory, newDir);
+      await File(
+        FilePath.join(App.dataPath, 'local_path'),
+      ).writeAsString(newPath);
     } catch (e, s) {
-      Log.error('Storage', '切换存储目录失败：$e', s);
-      return storageFailure(e);
-    } finally {
-      _switching = false;
+      Log.error("IO", e, s);
+      return e.toString();
     }
+    await directory.deleteContents(recursive: true);
+    path = newPath;
+    _checkNoMedia();
+    return null;
   }
 
   Future<String> findDefaultPath() async {
@@ -364,6 +255,20 @@ class LocalManager with ChangeNotifier {
     }
   }
 
+  Future<void> _checkPathValidation() async {
+    var testFile = File(FilePath.join(path, 'venera_test'));
+    try {
+      testFile.createSync();
+      testFile.deleteSync();
+    } catch (e) {
+      Log.error(
+        "IO",
+        "Failed to create test file in local path: $e\nUsing default path instead.",
+      );
+      path = await findDefaultPath();
+    }
+  }
+
   Future<void> init() async {
     _db = sqlite3.open('${App.dataPath}/local.db');
     _db.execute('''
@@ -381,20 +286,23 @@ class LocalManager with ChangeNotifier {
         PRIMARY KEY (id, comic_type)
       );
     ''');
-    final saved = File(FilePath.join(App.dataPath, 'local_path'));
-    final configured = await saved.exists() ? await saved.readAsString() : '';
-    path = configured.isEmpty ? await findDefaultPath() : configured;
-    try {
-      if (!await directory.exists() && (configured.isEmpty || !App.isAndroid)) {
-        await directory.create(recursive: true);
+    if (File(FilePath.join(App.dataPath, 'local_path')).existsSync()) {
+      path = File(FilePath.join(App.dataPath, 'local_path')).readAsStringSync();
+      if (!directory.existsSync()) {
+        path = await findDefaultPath();
       }
-      // A temporarily unmounted card must never change the selected path.
-      if (await directory.exists() && !documentPath(path)) {
-        await _checkNoMedia();
+    } else {
+      path = await findDefaultPath();
+    }
+    try {
+      if (!directory.existsSync()) {
+        await directory.create();
       }
     } catch (e, s) {
-      Log.error('Storage', '本地目录暂不可用：$e', s);
+      Log.error("IO", "Failed to create local folder: $e", s);
     }
+    _checkPathValidation();
+    _checkNoMedia();
     clearOfflineCache(App.cachePath, expiredOnly: true).catchError((Object e) {
       Log.error('LocalManager', '清理离线阅读缓存失败：$e');
     });
