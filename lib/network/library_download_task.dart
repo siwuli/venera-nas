@@ -33,6 +33,19 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
   Future<void> _worker = Future.value();
   OfflineChapter? _pending;
   @override
+  String? get localFolder => _pending?.base.path;
+
+  @override
+  void changeStorage(String oldRoot, String newRoot) {
+    _pending = null;
+  }
+
+  @override
+  Future<void> waitForStorageIdle() async {
+    await _worker.catchError((_) {});
+  }
+
+  @override
   LocalComic toLocalComic() => LocalManager().find(id, comicType)!;
   @override
   Map<String, dynamic> toJson() => {
@@ -104,6 +117,10 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
       if (server == null || server.davOnly || scope != server.cacheScope) {
         throw '请切回原漫画库';
       }
+      message = '正在检测本地目录';
+      notifyListeners();
+      await manager.checkWritable();
+      check();
       if (!server.bridge) {
         await server.libraries();
         check();
@@ -129,13 +146,16 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
         final book = byId[bookId];
         if (book == null) throw '章节已变更，请重新选择';
         final output = await layout.target(chapter, book.nameLabel);
-        final writer = OfflineChapter(
-          layout.base,
-          book,
-          staging: documentPath(layout.base.path)
-              ? Directory(FilePath.join(App.cachePath, 'offline-staging', id))
-              : null,
+        final cache = Directory(
+          FilePath.join(App.cachePath, 'offline-staging', id),
         );
+        final staged = OfflineChapter(layout.base, book, staging: cache);
+        final writer =
+            documentPath(layout.base.path) ||
+                await staged.stage.exists() ||
+                await staged.dest.exists()
+            ? staged
+            : OfflineChapter(layout.base, book);
         _pending = writer;
         final packed = await chapterPacked(output);
         if (!packed) {
@@ -212,7 +232,7 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
       message = e is String
           ? e
           : e is FileSystemException
-          ? '手机写入失败，请检查可用空间'
+          ? storageFailure(e)
           : '下载失败，请检查漫画库连接后继续';
       notifyListeners();
     }

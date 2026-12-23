@@ -8,6 +8,82 @@ class AppSettings extends StatefulWidget {
 }
 
 class _AppSettingsState extends State<AppSettings> {
+  Future<void> _useCardDirectory() async {
+    final manager = LocalManager();
+    List<String> cards;
+    try {
+      cards = await manager.cardPaths();
+    } catch (e) {
+      if (mounted) context.showMessage(message: '无法读取 TF 卡目录：$e');
+      return;
+    }
+    if (!mounted) return;
+    if (cards.isEmpty) {
+      context.showMessage(message: '未检测到 TF 卡，请确认卡片已插入并挂载');
+      return;
+    }
+    var target = cards.length == 1 ? cards.first : null;
+    target ??= await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('选择 TF 卡应用目录'),
+        children: [
+          for (final (index, path) in cards.indexed)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, path),
+              child: ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.sd_card_outlined),
+                title: Text('TF 卡 ${index + 1}'),
+                subtitle: Text(path),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (target == null || !mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('改用 TF 卡应用目录？'),
+        content: Text(
+          '新下载会保存到系统分配给 Venera NAS 的 TF 卡目录，不需要文件夹选择器。\n\n'
+          '已有漫画会先复制并校验，原目录会保留；已暂停的本地任务会改为从新目录继续。\n\n'
+          '$target',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('检测并切换'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final loading = showLoadingDialog(
+      context,
+      barrierDismissible: false,
+      allowCancel: false,
+    );
+    final result = await manager.setNewPath(target, create: true);
+    loading.close();
+    if (!mounted) return;
+    if (result != null) {
+      context.showMessage(message: result);
+      return;
+    }
+    if (manager.previousUnavailable) {
+      context.showMessage(message: '已切换到 TF 卡；原目录暂不可用，旧漫画尚未复制');
+    } else {
+      context.showMessage(message: '已切换到 TF 卡，写入与回读检测通过');
+    }
+    setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     return SmoothCustomScrollView(
@@ -53,6 +129,14 @@ class _AppSettingsState extends State<AppSettings> {
             },
           ),
         ).toSliver(),
+        if (App.isAndroid)
+          ListTile(
+            leading: const Icon(Icons.sd_card_outlined),
+            title: const Text('使用 TF 卡应用目录'),
+            subtitle: const Text('直接使用系统分配的目录，不需要文件夹选择器'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _useCardDirectory,
+          ).toSliver(),
         _CallbackSetting(
           title: "Set New Storage Path".tl,
           actionTitle: "Set".tl,

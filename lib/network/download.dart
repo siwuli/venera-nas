@@ -20,6 +20,7 @@ import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/comic_type.dart';
 import 'package:venera/foundation/local.dart';
+import 'package:venera/foundation/storage_path.dart';
 import 'package:venera/foundation/log.dart';
 import 'package:venera/foundation/res.dart';
 import 'package:venera/network/images.dart';
@@ -58,6 +59,14 @@ abstract class DownloadTask with ChangeNotifier {
 
   /// root path for the comic. If null, the task is not scheduled.
   String? path;
+  String? get localFolder => path;
+
+  void changeStorage(String oldRoot, String newRoot) {
+    final relative = relativeStoragePath(oldRoot, path);
+    if (relative != null) path = FilePath.join(newRoot, relative);
+  }
+
+  Future<void> waitForStorageIdle() async {}
 
   /// convert current state to json, which can be used to restore the task
   Map<String, dynamic> toJson();
@@ -207,6 +216,33 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
 
   String? _cover;
 
+  @override
+  void changeStorage(String oldRoot, String newRoot) {
+    super.changeStorage(oldRoot, newRoot);
+    final relative = relativeStoragePath(
+      oldRoot,
+      _cover?.replaceFirst('file://', ''),
+    );
+    if (relative != null) {
+      _cover = 'file://${FilePath.join(newRoot, relative)}';
+    }
+    if (path != null && !Directory(path!).existsSync()) {
+      path = null;
+      _cover = null;
+      if (!_archives) _index = _chapter = 0;
+    } else if (_cover != null &&
+        !File(_cover!.replaceFirst('file://', '')).existsSync()) {
+      _cover = null;
+    }
+  }
+
+  @override
+  Future<void> waitForStorageIdle() async {
+    while (_inFlight) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
+
   /// All images to download, key is chapter name
   Map<String, List<String>>? _images;
 
@@ -295,7 +331,9 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
     try {
       await _download();
     } catch (e) {
-      if (_isRunning) _setError(e.toString());
+      if (_isRunning) {
+        _setError(e is FileSystemException ? storageFailure(e) : e.toString());
+      }
     } finally {
       _inFlight = false;
     }
@@ -324,6 +362,13 @@ class ImagesDownloadTask extends DownloadTask with _TransferSpeedMixin {
       }
     }
 
+    try {
+      await LocalManager().checkWritable();
+    } catch (e) {
+      _setError(storageFailure(e));
+      return;
+    }
+    if (!_isRunning) return;
     if (path == null) {
       try {
         var dir = await LocalManager().findValidDirectory(
