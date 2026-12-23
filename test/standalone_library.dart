@@ -56,7 +56,8 @@ Future<void> main() async {
       r.response.write('{"id":"s","name":"Series"}');
     } else if (path == '/komga/api/v1/series/s/books') {
       r.response.write(
-        '{"content":[{"id":"b","name":"01.cbz","media":{"pagesCount":20}}]}',
+        '{"content":[{"id":"b","name":"01.cbz","media":{"pagesCount":20}},'
+        '{"id":"deleted","name":"02.cbz","deleted":true,"media":{"pagesCount":5}}]}',
       );
     } else if (path == '/komga/api/v1/books/b/pages/2') {
       r.response.add([1, 2, 3]);

@@ -401,9 +401,12 @@ class LibraryConnection {
       );
       rawBooks = res['content'] as List? ?? [];
     }
+    if (series['id'] != id) throw '漫画库返回的系列编号不匹配';
+    if (series['deleted'] == true) rawBooks = [];
     final books =
         rawBooks
             .whereType<Map>()
+            .where((row) => row['deleted'] != true)
             .map((e) => LibraryBook.fromJson(Map<String, dynamic>.from(e)))
             .toList()
           ..sort((a, b) {

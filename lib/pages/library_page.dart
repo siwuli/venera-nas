@@ -709,6 +709,16 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
     final saved = offline?.downloadedChapters.toSet() ?? <String>{};
     final busy = LocalManager().isDownloading(_localId, ComicType.local);
     final children = <Widget>[];
+    if (_error != null && series != null) {
+      children.add(
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.cloud_off_outlined),
+          title: const Text('未能核对漫画库，以下为缓存目录'),
+          trailing: TextButton(onPressed: _load, child: const Text('重试')),
+        ),
+      );
+    }
     if (series != null) {
       children.add(
         Row(
@@ -799,7 +809,10 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
         children.add(const SizedBox(height: 8));
         children.add(
           OutlinedButton.icon(
-            onPressed: busy || _server != Nas.current ? null : _save,
+            onPressed:
+                busy || _loading || _error != null || _server != Nas.current
+                ? null
+                : _save,
             icon: const Icon(Icons.download_outlined),
             label: Text(busy ? '正在下载到手机' : '下载到手机 · 选择章节'),
           ),

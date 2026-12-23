@@ -111,7 +111,7 @@ class NasLibrary {
       if (raw is Map) {
         for (final entry in raw.entries) {
           final value = entry.value;
-          if (value is! Map) continue;
+          if (value is! Map || value['detached'] == true) continue;
           final name = value['name'];
           if (name is! String) continue;
           final origin = originOfName(name);
@@ -144,6 +144,25 @@ class NasLibrary {
     return cachedSeries(seriesId)?.series.name;
   }
 
+  /// Forget a stale source association, without touching local files,
+  /// download destinations, favourites or reading history.
+  static void forgetMissingSeries(String source, String id, String? previous) {
+    if (previous == null) return;
+    final data = appdata.implicitData;
+    final key = _originIndexKey(source, id);
+    final index = Map<String, dynamic>.from(data[_indexKey] ?? {});
+    if (index[key] != null && index[key] != previous) return;
+    index.remove(key);
+    data[_indexKey] = index;
+    final cached = Map<String, dynamic>.from(data['nasLibraryCache'] ?? {});
+    // Keep metadata available for the history reader, but don't let the
+    // name-based fallback immediately recreate this deleted association.
+    final entry = cached[previous];
+    if (entry is Map) cached[previous] = {...entry, 'detached': true};
+    data['nasLibraryCache'] = cached;
+    appdata.writeImplicitData();
+  }
+
   /// Look up a library series for an online source comic. JM folder names
   /// contain the album ID, so `JM123456-...` can be found from a `jm:123456`
   /// detail page even if the library page has never been opened.
@@ -152,11 +171,14 @@ class NasLibrary {
     required String id,
     bool refresh = false,
     bool reportErrors = false,
+    Map<String, String>? verifiedRoots,
   }) async {
     var failed = false;
     final cached = seriesIdForSource(sourceKey, id);
     if (!refresh && cached != null) return cached;
-    final dest = Nas.destinationFor(sourceKey, id);
+    final dest =
+        Nas.destinationFor(sourceKey, id) ??
+        Nas.knownPaths(sourceKey, id).firstOrNull;
     if (sourceKey != 'jm' && dest == null) return null;
     final server = Nas.current;
     if (server == null || server.davOnly) return null;
@@ -164,7 +186,7 @@ class NasLibrary {
     try {
       Map<String, String> roots;
       try {
-        roots = await server.libraries();
+        roots = verifiedRoots ?? await server.libraries();
       } catch (_) {
         final saved =
             appdata.implicitData['nasLibraryRoot'] ??
@@ -206,7 +228,9 @@ class NasLibrary {
       // If the full scan found multiple destinations, only an explicitly
       // recorded download path above can resolve the ambiguity.
       final index = appdata.implicitData[_indexKey];
-      if (index is Map && index[_originIndexKey(sourceKey, id)] == '') {
+      if (!refresh &&
+          index is Map &&
+          index[_originIndexKey(sourceKey, id)] == '') {
         return null;
       }
       final saved =
@@ -217,6 +241,7 @@ class NasLibrary {
       for (final root in roots.keys) {
         if (!ordered.contains(root)) ordered.add(root);
       }
+      String? unique;
       for (final root in ordered) {
         try {
           final res = await server.listSeries(
@@ -229,15 +254,30 @@ class NasLibrary {
             final origin = originOfName(item.name);
             return origin?.sourceKey == sourceKey && origin?.id == id;
           });
-          if (matches.length > 1 || res.total > res.items.length) return null;
+          if (matches.length > 1 || res.total > res.items.length) {
+            if (reportErrors) throw '无法唯一识别漫画库系列';
+            return null;
+          }
           if (matches.isNotEmpty) {
             if (server != Nas.current) return null;
-            indexSeries(matches);
-            return matches.single.id;
+            if (unique != null && unique != matches.single.id) {
+              if (reportErrors) throw '不同漫画库中有同编号系列';
+              return null;
+            }
+            unique = matches.single.id;
           }
         } catch (_) {
           failed = true;
         }
+      }
+      if (!failed && unique != null && server == Nas.current) {
+        final current = Map<String, dynamic>.from(
+          appdata.implicitData[_indexKey] ?? {},
+        );
+        current[_originIndexKey(sourceKey, id)] = unique;
+        appdata.implicitData[_indexKey] = current;
+        appdata.writeImplicitData();
+        return unique;
       }
     } catch (_) {
       failed = true;

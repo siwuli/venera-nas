@@ -1,6 +1,7 @@
 import 'package:venera/network/nas.dart';
 import 'chapter_selection.dart';
 import 'package:venera/network/chapter_preflight.dart';
+import 'package:venera/network/download_inventory.dart';
 import 'package:venera/network/library_offline.dart';
 import 'package:venera/pages/library_page.dart';
 import 'package:venera/network/nas_library.dart';
@@ -74,7 +75,7 @@ class ComicPage extends StatefulWidget {
 }
 
 class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
-    with _ComicPageActions {
+    with WidgetsBindingObserver, _ComicPageActions {
   @override
   History? history;
 
@@ -98,6 +99,8 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   List<LibraryBook>? get knownLibraryBooks => _libraryBooks;
   bool _checkingLibrary = true;
   int _lookup = 0;
+  Set<int> _serverChapters = const {};
+  Timer? _scanRefresh;
   bool _lookupFailed = false;
   bool _filling = false;
 
@@ -127,69 +130,136 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   }
 
   Future<void> _fillMissing() async {
-    if (Nas.local) {
-      download(fill: true);
-      return;
-    }
-    if (_filling || _librarySeriesId == null) return;
+    if (_filling || _checkingLibrary) return;
     setState(() => _filling = true);
     try {
-      // Never enqueue a batch based on a cached or incomplete book list.
-      if (!await _resolveLibraryCopy(live: true) || !mounted) return;
-      if (_libraryBooks == null || _missingChapterCount == 0) return;
-      download(fill: true, destination: _originalPath);
+      if (!await _resolveLibraryCopy() || !mounted) return;
+      if (_missingChapterCount == 0) return;
+      if (_downloadedChapterIndexes.isEmpty) {
+        context.showMessage(message: '原有章节已移除，请重新选择要下载的章节');
+        return;
+      }
+      download(fill: true, destination: Nas.local ? null : _originalPath);
     } finally {
       if (mounted) setState(() => _filling = false);
     }
   }
 
-  Future<bool> _resolveLibraryCopy({
-    bool force = false,
-    bool live = false,
-  }) async {
+  void _clearDownloadStatus({bool failed = false}) {
+    _serverChapters = const {};
+    _librarySeriesId = null;
+    _libraryBooks = null;
+    _originalPath = null;
+    _lookupFailed = failed;
+    _checkingLibrary = false;
+  }
+
+  @override
+  Future<bool> _resolveLibraryCopy() async {
+    if (!mounted || data == null) return false;
     final serial = ++_lookup;
     final server = Nas.current;
-    if (server == null || server.davOnly) {
-      _checkingLibrary = false;
-      if (mounted) update();
-      return false;
+    final source = widget.sourceKey;
+    final id = widget.id;
+    final previous =
+        _librarySeriesId ?? NasLibrary.seriesIdForSource(source, id);
+    final remembered = Nas.knownPaths(source, id).firstOrNull;
+    final episodes = comic.chapters?.ids.toList() ?? [''];
+    bool current() => mounted && serial == _lookup && server == Nas.current;
+    if (server == null ||
+        (remembered == null && (source != 'jm' || server.davOnly))) {
+      setState(() => _clearDownloadStatus());
+      return true;
     }
+    setState(() {
+      _checkingLibrary = true;
+      _lookupFailed = false;
+    });
     try {
-      final seriesId = !force && _librarySeriesId != null
-          ? _librarySeriesId
-          : await NasLibrary.findSeriesForSource(
-              sourceKey: widget.sourceKey,
-              id: widget.id,
-              refresh: force,
-              reportErrors: true,
-            );
-      if (!mounted || serial != _lookup || server != Nas.current) return false;
-      final detail = seriesId == null
-          ? null
-          : live || force
-          ? await server.seriesDetail(seriesId)
-          : await NasLibrary.ensureSeries(seriesId);
-      if (!mounted || serial != _lookup || server != Nas.current) return false;
-      if ((live || force) && detail != null) {
-        NasLibrary.cacheSeries(detail.series, detail.books);
+      final roots = await server.libraries();
+      if (!current()) return false;
+      if (remembered != null && !roots.containsKey(remembered.root)) {
+        throw '目标库不可用';
+      }
+
+      // Re-resolve the path every time. A series ID from an earlier Komga scan
+      // may have disappeared or been replaced. Never fall back to reading cache.
+      ({LibrarySeries series, List<LibraryBook> books})? detail;
+      var catalogFailed = false;
+      if (!server.davOnly) {
+        try {
+          final seriesId = await NasLibrary.findSeriesForSource(
+            sourceKey: source,
+            id: id,
+            refresh: true,
+            reportErrors: true,
+            verifiedRoots: roots,
+          );
+          if (!current()) return false;
+          if (seriesId != null) detail = await server.seriesDetail(seriesId);
+        } catch (_) {
+          catalogFailed = true;
+        }
+      }
+      if (!current()) return false;
+      final linked = detail == null ? null : _verifiedPath(detail.series);
+      final path = linked ?? remembered;
+      // Verify app-managed directories against the same batched filesystem
+      // checks as the selector. Manually imported books may use arbitrary names.
+      final canInspect =
+          path != null &&
+          (server.bridge ? server.chapterStatus : server.hasDav) &&
+          (remembered != null ||
+              (source == 'jm' &&
+                  detail != null &&
+                  detail.books.isNotEmpty &&
+                  detail.books.every(
+                    (b) =>
+                        b.name.replaceFirst(
+                          RegExp(r'\.cbz$', caseSensitive: false),
+                          '',
+                        ) ==
+                        b.number.toString().padLeft(2, '0'),
+                  )));
+      if (catalogFailed && !canInspect) throw '漫画库暂时不可用';
+      final inventory = await DownloadInventory.inspect(
+        episodes: episodes,
+        liveBooks: detail?.books ?? const [],
+        destination: canInspect
+            ? ChapterPreflight(
+                server: server,
+                source: source,
+                id: id,
+                root: path.root,
+                path: path.relative,
+                davDirectory: path.davDirectory,
+                chapters: [
+                  for (final (i, ep) in episodes.indexed)
+                    (ep: ep, number: i + 1),
+                ],
+              )
+            : null,
+      );
+      if (!current()) return false;
+      if (detail != null && inventory.readable.isNotEmpty) {
+        NasLibrary.cacheSeries(detail.series, inventory.readable);
+      } else if (!catalogFailed &&
+          (inventory.saved.isEmpty || detail == null)) {
+        NasLibrary.forgetMissingSeries(source, id, previous);
       }
       setState(() {
-        _librarySeriesId = seriesId;
-        _libraryBooks = detail?.books;
-        _originalPath = detail == null ? null : _verifiedPath(detail.series);
+        _serverChapters = inventory.saved;
+        _librarySeriesId = inventory.readable.isEmpty
+            ? null
+            : detail?.series.id;
+        _libraryBooks = inventory.readable.isEmpty ? null : inventory.readable;
+        _originalPath = path;
         _checkingLibrary = false;
-        _lookupFailed = seriesId != null && detail == null;
+        _lookupFailed = false;
       });
-      return detail != null;
+      return true;
     } catch (_) {
-      if (mounted && serial == _lookup && server == Nas.current) {
-        setState(() {
-          _checkingLibrary = false;
-          _lookupFailed = true;
-          _libraryBooks = null;
-          _originalPath = null;
-        });
-      }
+      if (current()) setState(() => _clearDownloadStatus(failed: true));
       return false;
     }
   }
@@ -211,18 +281,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       }
       return result;
     }
-    final books = _libraryBooks;
-    if (books == null || books.isEmpty) return const {};
-    final chapters = comic.chapters;
-    final count = chapters?.length ?? 1;
-    final result = <int>{};
-    final ambiguous = <int>{};
-    for (final book in books) {
-      final i = book.number - 1;
-      if (i >= 0 && i < count && !result.add(i)) ambiguous.add(i);
-    }
-    result.removeAll(ambiguous);
-    return result;
+    return _serverChapters;
   }
 
   int get _missingChapterCount {
@@ -242,7 +301,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
         : colors.onSurfaceVariant;
     final text = busy
         ? '下载中'
-        : (!Nas.local && _checkingLibrary) || _filling
+        : _checkingLibrary || _filling
         ? '正在检查漫画库'
         : unknown
         ? '暂时无法核对章节'
@@ -252,7 +311,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
               : '已入库'
         : partial
         ? '部分已下载'
-        : Nas.current?.davOnly == true && !Nas.local
+        : Nas.current?.davOnly == true && !Nas.local && _originalPath == null
         ? 'WebDAV · 下载前核对章节'
         : '未下载';
     return Container(
@@ -285,11 +344,11 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
               '${total - missing} / $total 章',
               style: Theme.of(context).textTheme.labelMedium,
             ),
-          if (unknown || partial || complete)
+          if (Nas.current != null)
             IconButton(
               tooltip: '重新检查漫画库',
               visualDensity: VisualDensity.compact,
-              onPressed: () => _resolveLibraryCopy(force: true),
+              onPressed: _checkingLibrary ? null : _resolveLibraryCopy,
               icon: const Icon(Icons.refresh, size: 18),
             ),
         ],
@@ -300,13 +359,34 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   @override
   Set<int> get downloadedChapterIndexes => _downloadedChapterIndexes;
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        mounted &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      unawaited(_resolveLibraryCopy());
+    }
+  }
+
   void _onNasChanged() {
-    unawaited(_resolveLibraryCopy(force: true));
-    // The bridge triggers a Komga scan a few seconds after the final chapter
-    // is written, so refresh once more once that scan has likely completed.
-    Future.delayed(const Duration(seconds: 7), () {
-      if (mounted) unawaited(_resolveLibraryCopy(force: true));
+    _scanRefresh?.cancel();
+    unawaited(_resolveLibraryCopy());
+    _scanRefresh = Timer(const Duration(seconds: 7), () {
+      if (mounted && !_checkingLibrary) unawaited(_resolveLibraryCopy());
     });
+  }
+
+  Future<void> _openDownloadLibrary() async {
+    if (!await _resolveLibraryCopy() || !mounted) return;
+    final seriesId = _librarySeriesId;
+    if (seriesId == null) {
+      context.showMessage(message: '漫画库中已没有可下载的章节');
+      return;
+    }
+    await context.to(
+      () => LibrarySeriesPage(seriesId: seriesId, title: comic.title),
+    );
+    if (mounted) unawaited(_resolveLibraryCopy());
   }
 
   Future<void> _openLibraryCopy() async {
@@ -346,12 +426,15 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       ),
     );
     if (!mounted) return;
+    unawaited(_resolveLibraryCopy());
     history = HistoryManager().find(identity.id, identity.type) ?? entry;
     update();
   }
 
   @override
   void onReadEnd() {
+    if (!mounted) return;
+    unawaited(_resolveLibraryCopy());
     history ??= HistoryManager().find(
       widget.id,
       ComicType(widget.sourceKey.hashCode),
@@ -412,13 +495,15 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       widget.sourceKey,
       widget.id,
     );
-    unawaited(_resolveLibraryCopy());
+    WidgetsBinding.instance.addObserver(this);
     Nas.changed.addListener(_onNasChanged);
     LocalManager().addListener(update);
   }
 
   @override
   void dispose() {
+    _scanRefresh?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     Nas.changed.removeListener(_onNasChanged);
     LocalManager().removeListener(update);
     scrollController.removeListener(onScroll);
@@ -562,6 +647,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
 
   @override
   Future<void> onDataLoaded() async {
+    unawaited(_resolveLibraryCopy());
     isLiked = comic.isLiked ?? false;
     isFavorite = comic.isFavorite ?? false;
     // For sources with multi-folder favorites, prefer querying folders to get accurate favorite status
@@ -662,9 +748,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     bool isMobile = context.width < changePoint;
     bool hasHistory = history != null && (history!.ep > 1 || history!.page > 1);
     final missingChapters = _missingChapterCount;
-    final known = Nas.local
-        ? _downloadedChapterIndexes.isNotEmpty
-        : _libraryBooks != null;
+    final known = !_checkingLibrary && _downloadedChapterIndexes.isNotEmpty;
     final complete = known && missingChapters == 0;
     final partial = known && missingChapters > 0;
     final hideDownload = complete && Nas.local;
@@ -679,16 +763,13 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
       child: Column(
         children: [
           _libraryStatus(complete, partial, missingChapters),
-          if (_librarySeriesId != null && _libraryBooks?.isNotEmpty == true)
+          if (!_checkingLibrary &&
+              _librarySeriesId != null &&
+              _libraryBooks?.isNotEmpty == true)
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
-                onPressed: () => context.to(
-                  () => LibrarySeriesPage(
-                    seriesId: _librarySeriesId!,
-                    title: comic.title,
-                  ),
-                ),
+                onPressed: _openDownloadLibrary,
                 icon: const Icon(Icons.download_for_offline_outlined),
                 label: const Text('从漫画库下载到手机'),
               ),

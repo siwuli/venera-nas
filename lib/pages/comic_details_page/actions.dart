@@ -133,6 +133,7 @@ abstract mixin class _ComicPageActions {
 
   void onReadEnd();
 
+  Future<bool> _resolveLibraryCopy();
   NasPath? get originalDestination;
   List<LibraryBook>? get knownLibraryBooks;
   String? get knownSeriesId;
@@ -176,6 +177,12 @@ abstract mixin class _ComicPageActions {
       final server = Nas.current;
       final key = comic.sourceKey;
       final id = comic.id;
+      // A source download to the phone may instead use a mapped Komga book.
+      // Verify it before building the selector, even if the page stayed open.
+      if (local && !fill && server != null && !server.davOnly) {
+        await _resolveLibraryCopy();
+        if (server != Nas.current || local != Nas.local) return;
+      }
       final original = originalDestination;
       final previous = Nas.knownPaths(key, id);
       final switched =

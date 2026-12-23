@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:venera/network/download_inventory.dart';
 import 'package:venera/network/library_models.dart';
 import 'package:venera/network/chapter_preflight.dart';
 import 'package:venera/network/library_connection.dart';
@@ -72,6 +73,76 @@ ChapterPreflight plan(LibraryConnection server, int count) => ChapterPreflight(
 );
 
 Future<void> main() async {
+  final storage = MockServer();
+  final episodes = List.generate(229, (i) => 'ep$i');
+  final stale = List.generate(
+    42,
+    (i) => LibraryBook.fromJson({
+      'id': 'b$i',
+      'number': i + 1,
+      'name': 'chapter ${i + 1}',
+    }),
+  );
+  Future<DownloadInventory> inspect() => DownloadInventory.inspect(
+    episodes: episodes,
+    liveBooks: stale,
+    destination: plan(storage, episodes.length),
+  );
+  storage.completed.addAll(episodes.take(42));
+  var inventory = await inspect();
+  check(
+    inventory.saved.length == 42 &&
+        inventory.readable.length == 42 &&
+        storage.batches == 2,
+    '229 chapters with 42 saved, two read-only batches',
+  );
+  storage.completed.removeAll(episodes.take(40));
+  inventory = await inspect();
+  check(
+    inventory.saved.length == 2 &&
+        inventory.readable.first.number == 41 &&
+        inventory.readable.last.number == 42,
+    'deleted chapters disappear without renumbering survivors',
+  );
+  storage.completed.clear();
+  inventory = await inspect();
+  check(
+    inventory.saved.isEmpty && inventory.readable.isEmpty,
+    'stale 42-book catalog cannot revive a deleted directory',
+  );
+  storage.completed.add('ep218');
+  inventory = await inspect();
+  check(
+    inventory.saved.single == 218 && inventory.readable.isEmpty,
+    'new archive ahead of Komga scan does not create a false reading link',
+  );
+  storage.corrupt = true;
+  bool unknown = false;
+  try {
+    await inspect();
+  } catch (_) {
+    unknown = true;
+  }
+  check(
+    unknown,
+    'failed verification remains unknown instead of using a stale count',
+  );
+  final empty = await DownloadInventory.inspect(
+    episodes: episodes,
+    liveBooks: [],
+  );
+  check(
+    empty.saved.isEmpty && empty.readable.isEmpty,
+    'empty live catalog means no remote downloads',
+  );
+  final duplicate = await DownloadInventory.inspect(
+    episodes: episodes,
+    liveBooks: [stale.first, stale.first, stale.last],
+  );
+  check(
+    duplicate.saved.single == 41,
+    'ambiguous chapter numbers do not count as saved',
+  );
   final preview = MockServer()
     ..completed.addAll(['ep0', 'ep128'])
     ..running = 'ep1'
