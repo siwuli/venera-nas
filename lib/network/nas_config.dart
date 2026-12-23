@@ -225,12 +225,10 @@ class _ServerPageState extends State<ServerPage> {
                     isExpanded: true,
                     decoration: const InputDecoration(labelText: '正文下载方式'),
                     items: const [
-                      DropdownMenuItem(
-                        value: 'ask',
-                        child: Text('优先服务器，手机中转前询问'),
-                      ),
+                      DropdownMenuItem(value: 'ask', child: Text('手机中转前询问')),
                       DropdownMenuItem(value: 'server', child: Text('仅服务器下载')),
                       DropdownMenuItem(value: 'auto', child: Text('允许自动手机中转')),
+                      DropdownMenuItem(value: 'relay', child: Text('仅手机中转')),
                     ],
                     onChanged: busy
                         ? null
@@ -238,8 +236,9 @@ class _ServerPageState extends State<ServerPage> {
                   ),
                   const SizedBox(height: 8),
                   Text(switch (policy) {
-                    'auto' => '直下失败时手机会下载并上传图片，可能消耗大量流量。',
-                    'server' => '无法直下就暂停。手机仍会加载图源信息、票据和封面。',
+                    'auto' => 'Komiic 直接由手机中转。其他图源优先直下，必要时手机会下载并上传图片，可能消耗大量流量。',
+                    'relay' => '所有图源均由手机获取图片并上传到接收服务，建议使用 Wi-Fi。',
+                    'server' => 'Komiic 会在申请图片前暂停。其他图源无法直下也会暂停。手机仍会请求图源信息。',
                     _ => '需要手机传图时暂停，在下载队列确认后才会中转该章。',
                   }, style: Theme.of(context).textTheme.bodySmall),
                 ],

@@ -138,14 +138,19 @@ class JsEngine with _JSEngineApi, JsUiApi, Init {
             }
             var data = message["data"];
             var source = ComicSource.find(key)!;
+            if (source.data.containsKey(dataKey) && source.data[dataKey] == data) {
+              return null;
+            }
             source.data[dataKey] = data;
             source.saveData();
           case 'delete_data':
             String key = message["key"];
             String dataKey = message["data_key"];
             var source = ComicSource.find(key);
-            source?.data.remove(dataKey);
-            source?.saveData();
+            if (source != null && source.data.containsKey(dataKey)) {
+              source.data.remove(dataKey);
+              source.saveData();
+            }
           case 'http':
             return _http(Map.from(message));
           case 'html':

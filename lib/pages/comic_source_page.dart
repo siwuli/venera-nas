@@ -8,29 +8,52 @@ import 'package:venera/foundation/app.dart';
 import 'package:venera/foundation/appdata.dart';
 import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/log.dart';
+import 'package:venera/foundation/json_store.dart';
+import 'package:venera/foundation/source_update.dart';
 import 'package:venera/network/app_dio.dart';
 import 'package:venera/network/cookie_jar.dart';
 import 'package:venera/pages/webview.dart';
-import 'package:venera/utils/ext.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
 class ComicSourcePage extends StatelessWidget {
   const ComicSourcePage({super.key});
 
+  static Future<bool> _confirm(String text) async {
+    return await showDialog<bool>(
+          context: App.rootContext,
+          builder: (context) => ContentDialog(
+            title: 'Updates'.tl,
+            content: Text(text).paddingHorizontal(16),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text('Update'.tl),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
   static Future<void> update(
     ComicSource source, [
     bool showLoading = true,
+    SourceUpdate? confirmed,
   ]) async {
-    if (!source.url.isURL) {
-      if (showLoading) {
-        App.rootContext.showMessage(message: "Invalid url config");
+    final manager = ComicSourceManager();
+    var target = confirmed;
+    if (showLoading) {
+      if (!manager.updateTargets.containsKey(source.key)) {
+        await checkComicSourceUpdate();
+      }
+      target = manager.updateTargets[source.key];
+      if (target != null &&
+          target.script.toString() != source.url &&
+          !await _confirm(target.describe(source.name, source.url))) {
         return;
-      } else {
-        throw Exception("Invalid url config");
       }
     }
-    ComicSourceManager().remove(source.key);
     bool cancel = false;
     LoadingDialogController? controller;
     if (showLoading) {
@@ -41,63 +64,97 @@ class ComicSourcePage extends StatelessWidget {
       );
     }
     try {
-      var res = await AppDio().get<String>(
-        source.url,
+      final script = target?.script ?? Uri.parse(source.url);
+      if (!SourceUpdate.isWeb(script)) {
+        throw const FormatException('Invalid source URL');
+      }
+      if (target != null &&
+          (target.listUrl != appdata.settings['comicSourceListUrl'] ||
+              !compareSemVer(target.version, source.version))) {
+        throw const FormatException('Please check for updates again');
+      }
+      final res = await AppDio().get<String>(
+        script.toString(),
         options: Options(
           responseType: ResponseType.plain,
           headers: {"cache-time": "no"},
         ),
       );
       if (cancel) return;
-      controller?.close();
-      await ComicSourceParser().parse(res.data!, source.filePath);
-      await io.File(source.filePath).writeAsString(res.data!);
-      if (ComicSourceManager().availableUpdates.containsKey(source.key)) {
-        ComicSourceManager().availableUpdates.remove(source.key);
+      if (res.statusCode != 200 ||
+          res.data == null ||
+          manager.find(source.key) != source ||
+          (target != null &&
+              target.listUrl != appdata.settings['comicSourceListUrl'])) {
+        throw const FormatException('Source update interrupted');
       }
+      controller?.close();
+      controller = null;
+      // Parsing temporarily sets the JS registry. Reload the original file on
+      // failure and run init only once, after the atomic replacement.
+      try {
+        final replacement = await ComicSourceParser().parse(
+          res.data!,
+          source.filePath,
+          replacingKey: source.key,
+          expectedVersion: target?.version,
+        );
+        if (compareSemVer(source.version, replacement.version)) {
+          throw const FormatException('Source downgrade rejected');
+        }
+        await writeSnapshot(io.File(source.filePath), res.data!);
+        manager.clearAvailableUpdate(source.key);
+      } finally {
+        await manager.reload();
+      }
+      if (showLoading) App.forceRebuild();
     } catch (e) {
       if (cancel) return;
-      if (showLoading) {
-        App.rootContext.showMessage(message: e.toString());
-      } else {
-        rethrow;
-      }
-    }
-    await ComicSourceManager().reload();
-    if (showLoading) {
-      App.forceRebuild();
+      if (!showLoading) rethrow;
+      App.rootContext.showMessage(message: e.toString());
+    } finally {
+      if (!cancel) controller?.close();
     }
   }
 
   static Future<int> checkComicSourceUpdate() async {
-    if (ComicSource.all().isEmpty) {
-      return 0;
-    }
-    var dio = AppDio();
-    var res = await dio.get<String>(appdata.settings['comicSourceListUrl']);
-    if (res.statusCode != 200) {
-      return -1;
-    }
-    var list = jsonDecode(res.data!) as List;
-    var versions = <String, String>{};
-    for (var source in list) {
-      versions[source['key']] = source['version'];
-    }
-    var shouldUpdate = <String>[];
-    for (var source in ComicSource.all()) {
-      if (versions.containsKey(source.key) &&
-          compareSemVer(versions[source.key]!, source.version)) {
-        shouldUpdate.add(source.key);
+    if (ComicSource.all().isEmpty) return 0;
+    final listUrl = appdata.settings['comicSourceListUrl'] as String;
+    try {
+      final res = await AppDio().get<String>(
+        listUrl,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {"cache-time": "no"},
+        ),
+      );
+      if (res.statusCode != 200 ||
+          listUrl != appdata.settings['comicSourceListUrl']) {
+        return -1;
       }
-    }
-    if (shouldUpdate.isNotEmpty) {
-      var updates = <String, String>{};
-      for (var key in shouldUpdate) {
-        updates[key] = versions[key]!;
+      final candidates = SourceUpdate.fromList(
+        listUrl,
+        jsonDecode(res.data!) as List,
+      );
+      final updates = <String, SourceUpdate>{};
+      for (final source in ComicSource.all()) {
+        final entry = candidates[source.key];
+        if (entry == null) continue;
+        try {
+          if (compareSemVer(entry.version, source.version)) {
+            updates[source.key] = entry;
+          }
+        } on FormatException {
+          continue;
+        } on RangeError {
+          continue;
+        }
       }
       ComicSourceManager().updateAvailableUpdates(updates);
+      return updates.length;
+    } catch (_) {
+      return -1;
     }
-    return shouldUpdate.length;
   }
 
   @override
@@ -340,6 +397,7 @@ class _ComicSourceList extends StatefulWidget {
 class _ComicSourceListState extends State<_ComicSourceList> {
   List? json;
   bool changed = false;
+  String? loadedListUrl;
   var controller = TextEditingController();
 
   void load() async {
@@ -356,12 +414,20 @@ class _ComicSourceListState extends State<_ComicSourceList> {
     }
     var dio = AppDio();
     try {
-      var res = await dio.get<String>(controller.text);
+      final url = controller.text;
+      var res = await dio.get<String>(
+        url,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {'cache-time': 'no'},
+        ),
+      );
       if (res.statusCode != 200) {
         throw "error";
       }
-      if (mounted) {
+      if (mounted && url == controller.text) {
         setState(() {
+          loadedListUrl = url;
           json = jsonDecode(res.data!);
         });
       }
@@ -387,6 +453,7 @@ class _ComicSourceListState extends State<_ComicSourceList> {
     super.dispose();
     if (changed) {
       appdata.settings['comicSourceListUrl'] = controller.text;
+      ComicSourceManager().updateAvailableUpdates({});
       appdata.saveData();
     }
   }
@@ -477,23 +544,15 @@ class _ComicSourceListState extends State<_ComicSourceList> {
             : Button.filled(
                 child: Text("Add".tl),
                 onPressed: () async {
-                  var fileName = json![index]["fileName"];
-                  var url = json![index]["url"];
-                  if (url == null || !(url.toString()).isURL) {
-                    var listUrl =
-                        appdata.settings['comicSourceListUrl'] as String;
-                    if (listUrl
-                        .replaceFirst("https://", "")
-                        .replaceFirst("http://", "")
-                        .contains("/")) {
-                      url =
-                          listUrl.substring(0, listUrl.lastIndexOf("/") + 1) +
-                          fileName;
-                    } else {
-                      url = '$listUrl/$fileName';
-                    }
+                  final target = SourceUpdate.fromList(loadedListUrl!, [
+                    json![index],
+                  ])[key];
+                  if (target == null) {
+                    context.showMessage(message: "Invalid url config");
+                    return;
                   }
-                  await widget.onAdd(url);
+                  await widget.onAdd(target.script.toString());
+                  if (!mounted) return;
                   setState(() {});
                 },
               ).fixHeight(32);
@@ -650,6 +709,7 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
       isLoading = true;
     });
     var count = await ComicSourcePage.checkComicSourceUpdate();
+    if (!mounted) return;
     if (count == -1) {
       context.showMessage(message: "Network error".tl);
     } else if (count == 0) {
@@ -663,43 +723,25 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
   }
 
   void showUpdateDialog() async {
-    var text = ComicSourceManager().availableUpdates.entries
-        .map((e) {
-          return "${ComicSource.find(e.key)!.name}: ${e.value}";
+    final targets = ComicSourceManager().updateTargets;
+    final text = targets.entries
+        .map((entry) {
+          final source = ComicSource.find(entry.key)!;
+          return entry.value.describe(source.name, source.url);
         })
-        .join("\n");
-    bool doUpdate = false;
-    await showDialog(
-      context: App.rootContext,
-      builder: (context) {
-        return ContentDialog(
-          title: "Updates".tl,
-          content: Text(text).paddingHorizontal(16),
-          actions: [
-            FilledButton(
-              onPressed: () {
-                doUpdate = true;
-                context.pop();
-              },
-              child: Text("Update".tl),
-            ),
-          ],
-        );
-      },
-    );
-    if (doUpdate) {
+        .join('\n\n');
+    if (await ComicSourcePage._confirm(text) && mounted) {
       var loadingController = showLoadingDialog(
         context,
         message: "Updating".tl,
         withProgress: true,
       );
       int current = 0;
-      int total = ComicSourceManager().availableUpdates.length;
+      int total = targets.length;
       try {
-        var shouldUpdate = ComicSourceManager().availableUpdates.keys.toList();
-        for (var key in shouldUpdate) {
+        for (final key in targets.keys) {
           var source = ComicSource.find(key)!;
-          await ComicSourcePage.update(source, false);
+          await ComicSourcePage.update(source, false, targets[key]);
           current++;
           loadingController.setProgress(current / total);
         }
@@ -721,7 +763,7 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
             )
           : Icon(Icons.update),
       label: Text("Check updates".tl),
-      onPressed: check,
+      onPressed: isLoading ? null : check,
     );
   }
 }
@@ -899,7 +941,7 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
   Iterable<Widget> buildSourceSettings() sync* {
     // Try to get dynamic settings first (for getters), fall back to cached settings
     var settingsMap = source.getSettingsDynamic() ?? source.settings;
-    
+
     if (settingsMap == null) {
       return;
     } else if (source.data['settings'] == null) {

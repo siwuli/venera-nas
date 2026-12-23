@@ -87,6 +87,8 @@ with (
         raise ValueError("Missing Flutter Material icon asset")
     for item in apk.infolist():
         data = apk.read(item)
+        if item.filename == "assets/flutter_assets/assets/translation.json":
+            data = (pathlib.Path(__file__).resolve().parents[1] / "assets/translation.json").read_bytes()
         if item.filename == font_asset:
             data = material.read_bytes()
         if item.filename == "AndroidManifest.xml":

@@ -40,8 +40,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
   String? _loadedEp, _approvedEp;
   Future<Res<List<String>>>? _pages;
   String? relayReason;
+  bool _previousRejection = false;
   bool serverRunning = false;
-  bool get canRefresh => isError && _pages != null;
+  bool get canRefresh => isError && relayReason == null && _pages != null;
 
   void approveRelay() {
     if (!isPaused || relayReason == null || Nas.current?.policy != 'ask') {
@@ -60,12 +61,15 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
 
   // Reuse the same tickets for manual fallback, retries and quick pauses.
   // Never put temporary page credentials in the persisted queue.
-  Future<Res<List<String>>> loadPages(String ep) async {
+  void selectChapter(String ep) {
     if (_loadedEp != ep) {
       _loadedEp = ep;
       _approvedEp = null;
       _pages = null;
     }
+  }
+
+  Future<Res<List<String>>> loadPages(String ep) async {
     final request = _pages ??= source.loadComicPages!(
       id,
       comic!.chapters == null ? null : ep,
@@ -76,20 +80,22 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         _pages = null;
       }
       return result;
-    } catch (_) {
+    } catch (e) {
       if (identical(request, _pages)) _pages = null;
-      throw '图源请求失败，请检查登录和网络';
+      return Res.error(e.toString());
     }
   }
 
   void requireRelay(String reason, String label) {
-    if (_approvedEp == _loadedEp && _loadedEp != null) return;
-    switch (Nas.current!.policy) {
-      case 'auto':
+    switch (relayDecision(
+      Nas.current!.policy,
+      approved: _approvedEp == _loadedEp && _loadedEp != null,
+    )) {
+      case RelayDecision.allow:
         return;
-      case 'server':
+      case RelayDecision.stop:
         throw '$label · $reason。仅服务器模式已暂停';
-      default:
+      case RelayDecision.confirm:
         relayReason = reason;
         throw '$label · $reason。已暂停，等待确认';
     }
@@ -108,6 +114,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     'active': active.toList(),
     'completed': completedEpisodes.toList(),
     'storage': storageScope,
+    if (_previousRejection) 'relayAfterRejection': true,
   };
   static NasTask? restore(Map j) {
     final source = ComicSource.find(j['source']);
@@ -123,6 +130,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       ..completedEpisodes.addAll(
         (j['completed'] as List? ?? []).whereType<String>(),
       )
+      .._previousRejection = j['relayAfterRejection'] == true
       ..storageScope = j['storage'] as String?;
   }
 
@@ -287,7 +295,13 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       throw '下载目标已更换，请切回原服务器或重新创建任务';
     }
     storageScope = server.cacheScope;
-    comic ??= (await source.loadComicInfo!(id)).data;
+    if (comic == null) {
+      update('获取图源章节列表');
+      final details = await source.loadComicInfo!(id);
+      check(run);
+      if (details.error) throw '章节列表 · ${sourceFailure(details.errorMessage)}';
+      comic = details.data;
+    }
     final info = comic!;
     final all = info.chapters?.allChapters ?? {'': info.title};
     final ids = all.keys.toList();
@@ -389,6 +403,11 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         );
       }
 
+      final preference = preferredRelayReason(
+        server,
+        source.key,
+        previousRejection: _previousRejection,
+      );
       final result = await preflight.loadIfMissing(
         position,
         all[ep]!,
@@ -407,21 +426,35 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           message = '已入库 · $label';
           completed(key, ep);
         },
-        load: () {
-          update('解析图源 · $label');
+        load: () async {
           check(run);
-          return loadPages(ep);
+          selectChapter(ep);
+          if (preference != null) requireRelay(preference, label);
+          update('获取图片列表 · $label');
+          try {
+            return await waitForChapter(
+              loadPages(ep),
+              onProgress: (seconds) {
+                if (epoch == run) update('获取图片列表 · $label · 已等待 $seconds 秒');
+              },
+            );
+          } on TimeoutException {
+            throw '$label · 等待图源超过 30 秒，已暂停。继续时复用原请求';
+          }
         },
       );
       check(run);
       if (result == null) continue;
-      if (result.error || result.data.isEmpty) {
-        throw '图源未返回图片 · $label，请检查登录或重试';
-      }
+      if (result.error) throw '$label · ${sourceFailure(result.errorMessage)}';
+      if (result.data.isEmpty) throw '$label · 图源返回了空的图片列表';
       final pages = result.data;
       if (!coverTried) {
         coverTried = true;
-        coverData = await loadCover();
+        update('获取封面 · $label');
+        coverData = await loadCover().timeout(
+          const Duration(seconds: 8),
+          onTimeout: () => null,
+        );
         check(run);
       }
       final meta = <String, dynamic>{
@@ -500,18 +533,20 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
         await checkpoint(tag, ep);
         continue;
       }
-      final attempt = _approvedEp == ep
+      update('准备图片请求 · $label');
+      final attempt = preference != null || _approvedEp == ep
           ? (items: null, reason: null)
           : await direct(pages, ep, run);
       check(run);
       if (attempt.reason != null) requireRelay(attempt.reason!, label);
       final body = <String, dynamic>{
         ...meta,
-        'items': attempt.items,
+        if (attempt.items != null) 'items': attempt.items,
         ...server.threadOptions(_threads),
       };
       final artwork = coverData;
       if (!coverSent && artwork != null) body['cover'] = base64Encode(artwork);
+      update(attempt.items == null ? '准备手机中转 · $label' : '提交服务器 · $label');
       var state = await Nas.call('/begin', body);
       final key = state['key'];
       if (key is! String || !RegExp(r'^[a-f0-9]{64}$').hasMatch(key)) {
@@ -546,7 +581,7 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       if (state['state'] == 'relay') {
         final reason = state['phase'] == 'failed'
             ? bridgeError(state)
-            : '接收服务未能直下';
+            : preference ?? attempt.reason ?? '接收服务未能直下';
         final received = (state['received'] as List).length;
         progress = (done + received / pages.length) / wanted.length;
         if (state['phase'] == 'failed' &&
@@ -566,6 +601,9 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
           label,
           (n) => progress = (done + n / pages.length) / wanted.length,
         );
+        if (attempt.items != null && rememberRelayAfterSuccess(state)) {
+          _previousRejection = true;
+        }
       } else if (state['state'] != 'done') {
         throw '$label · 服务器状态异常，请查看服务器任务';
       }

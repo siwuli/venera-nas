@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+import 'package:venera/foundation/source_sync.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/components/window_frame.dart';
 import 'package:venera/foundation/app.dart';
@@ -25,13 +28,33 @@ class DataSync with ChangeNotifier {
       downloadData();
     }
     LocalFavoritesManager().addListener(onDataChanged);
-    ComicSourceManager().addListener(onDataChanged);
+    ComicSourceManager().contentRevision.addListener(onDataChanged);
     if (App.isDesktop) {
       Future.delayed(const Duration(seconds: 1), () {
         var controller = WindowFrame.of(App.rootContext);
         controller.addCloseListener(_handleWindowClose);
       });
     }
+  }
+
+  final _clock = Stopwatch()..start();
+  final _sourceSchedule = SourceSyncSchedule();
+  Timer? _sourceTimer;
+
+  void onSourceDataChanged() {
+    if (!isEnabled) return;
+    _sourceTimer?.cancel();
+    _sourceTimer = Timer(_sourceSchedule.changed(_clock.elapsed), _flushSourceData);
+  }
+
+  void _flushSourceData() {
+    _sourceTimer = null;
+    if (!isEnabled) return;
+    if (isDownloading || isUploading || _haveWaitingTask) {
+      _sourceTimer = Timer(const Duration(seconds: 10), _flushSourceData);
+      return;
+    }
+    uploadData();
   }
 
   void onDataChanged() {
@@ -109,6 +132,9 @@ class DataSync with ChangeNotifier {
       await Future.delayed(const Duration(milliseconds: 100));
     }
     _haveWaitingTask = false;
+    _sourceTimer?.cancel();
+    _sourceTimer = null;
+    _sourceSchedule.backupStarted(_clock.elapsed);
     _isUploading = true;
     _lastError = null;
     notifyListeners();
@@ -224,6 +250,8 @@ class DataSync with ChangeNotifier {
           final localFile = File(FilePath.join(dir.path, 'download.venera'));
           await client.read2File(file.name, localFile.path);
           await importAppData(localFile, true);
+          _sourceTimer?.cancel();
+          _sourceTimer = null;
         } finally {
           await dir.deleteIgnoreError(recursive: true);
         }

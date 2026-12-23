@@ -83,7 +83,12 @@ class ComicSourceParser {
     }
   }
 
-  Future<ComicSource> parse(String js, String filePath) async {
+  Future<ComicSource> parse(
+    String js,
+    String filePath, {
+    String? replacingKey,
+    String? expectedVersion,
+  }) async {
     js = js.replaceAll("\r\n", "\n");
     var line1 = js
         .split('\n')
@@ -108,6 +113,12 @@ class ComicSourceParser {
     var version =
         JsEngine().runCode("this['temp'].version") ??
         (throw ComicSourceParseException('version is required'));
+    if (replacingKey != null && key != replacingKey) {
+      throw ComicSourceParseException('Source key mismatch');
+    }
+    if (expectedVersion != null && version != expectedVersion) {
+      throw ComicSourceParseException('Subscription version mismatch');
+    }
     var minAppVersion = JsEngine().runCode("this['temp'].minAppVersion");
     var url = JsEngine().runCode("this['temp'].url");
     if (minAppVersion != null) {
@@ -120,7 +131,8 @@ class ComicSourceParser {
       }
     }
     for (var source in ComicSource.all()) {
-      if (source.key == key) {
+      if (source.key == key &&
+          !(key == replacingKey && source.filePath == filePath)) {
         throw ComicSourceParseException("key($key) already exists");
       }
     }
@@ -169,7 +181,7 @@ class ComicSourceParser {
 
     await source.loadData();
 
-    if (_checkExists("init")) {
+    if (replacingKey == null && _checkExists("init")) {
       Future.delayed(const Duration(milliseconds: 50), () {
         JsEngine().runCode("ComicSource.sources.$_key.init()");
       });

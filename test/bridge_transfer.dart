@@ -8,6 +8,50 @@ void check(bool ok, String label) {
 
 Future<void> main() async {
   final c = LibraryConnection({'url': 'https://bridge.invalid'});
+  for (final key in ['Komiic', 'komiic', 'KOMIIC', 'komiic_dual']) {
+    check(preferredRelayReason(c, key) != null, '$key skips server probe');
+  }
+  check(
+    preferredRelayReason(c, 'other') == null,
+    'ordinary source can go direct',
+  );
+  check(
+    relayDecision(c.policy, approved: false) == RelayDecision.confirm &&
+        relayDecision(c.policy, approved: true) == RelayDecision.allow,
+    'ask before tickets and honour consent',
+  );
+  c.data['policy'] = 'server';
+  check(
+    preferredRelayReason(c, 'Komiic') != null &&
+        relayDecision(c.policy, approved: true) == RelayDecision.stop &&
+        preferredRelayReason(c, 'other', previousRejection: true) == null,
+    'server-only never uses old relay consent',
+  );
+  c.data['policy'] = 'relay';
+  check(
+    preferredRelayReason(c, 'other') != null &&
+        relayDecision(c.policy, approved: false) == RelayDecision.allow,
+    'relay only bypasses probes for all sources',
+  );
+  c.data['policy'] = 'auto';
+  check(
+    preferredRelayReason(c, 'Komiic') != null &&
+        relayDecision(c.policy, approved: false) == RelayDecision.allow,
+    'automatic Komiic relay',
+  );
+  check(
+    preferredRelayReason(c, 'other', previousRejection: true) != null &&
+        rememberRelayAfterSuccess({'phase': 'failed', 'error': 'http_403'}) &&
+        rememberRelayAfterSuccess({'phase': 'failed', 'error': 'http_401'}) &&
+        !rememberRelayAfterSuccess({'phase': 'failed', 'error': 'timeout'}) &&
+        !rememberRelayAfterSuccess({'phase': 'failed', 'error': 'http_429'}) &&
+        !rememberRelayAfterSuccess({'phase': 'failed', 'error': 'storage'}),
+    'only remember a rejected direct attempt',
+  );
+  c.data['mode'] = 'webdav';
+  check(preferredRelayReason(c, 'Komiic') == null, 'WebDAV unchanged');
+  c.data.remove('mode');
+  c.data.remove('policy');
   check(c.threadOptions(5).isEmpty, 'legacy servers receive no new fields');
   c.maxDownloadThreads = 8;
   check(

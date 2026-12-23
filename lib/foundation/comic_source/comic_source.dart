@@ -19,7 +19,9 @@ import 'package:venera/utils/init.dart';
 import 'package:venera/utils/io.dart';
 import 'package:venera/utils/translations.dart';
 
+import '../json_store.dart';
 import '../js_engine.dart';
+import '../source_update.dart';
 import '../log.dart';
 
 part 'category.dart';
@@ -73,37 +75,57 @@ class ComicSourceManager with ChangeNotifier, Init {
     }
   }
 
+  // A new update badge only affects the UI, not the backup contents.
+  final contentRevision = ValueNotifier<int>(0);
+
+  void _notifyContentChanged() {
+    contentRevision.value++;
+    notifyListeners();
+  }
+
   Future reload() async {
     _sources.clear();
     JsEngine().runCode("ComicSource.sources = {};");
     await doInit();
-    notifyListeners();
+    _notifyContentChanged();
   }
 
   void add(ComicSource source) {
     _sources.add(source);
-    notifyListeners();
+    _notifyContentChanged();
   }
 
   void remove(String key) {
     _sources.removeWhere((element) => element.key == key);
-    notifyListeners();
+    _notifyContentChanged();
   }
 
   bool get isEmpty => _sources.isEmpty;
 
-  /// Key is the source key, value is the version.
-  final _availableUpdates = <String, String>{};
+  Map<String, SourceUpdate> _availableUpdates = {};
 
-  void updateAvailableUpdates(Map<String, String> updates) {
-    _availableUpdates.addAll(updates);
-    notifyListeners();
+  void updateAvailableUpdates(Map<String, SourceUpdate> updates) {
+    final changed =
+        _availableUpdates.length != updates.length ||
+        updates.entries.any(
+          (e) =>
+              _availableUpdates[e.key]?.version != e.value.version ||
+              _availableUpdates[e.key]?.script != e.value.script,
+        );
+    _availableUpdates = Map.of(updates);
+    if (changed) notifyListeners();
   }
 
-  Map<String, String> get availableUpdates => Map.from(_availableUpdates);
+  void clearAvailableUpdate(String key) => _availableUpdates.remove(key);
+
+  Map<String, SourceUpdate> get updateTargets =>
+      Map.unmodifiable(_availableUpdates);
+
+  Map<String, String> get availableUpdates =>
+      _availableUpdates.map((k, v) => MapEntry(k, v.version));
 
   void notifyStateChange() {
-    notifyListeners();
+    _notifyContentChanged();
   }
 }
 
@@ -221,13 +243,13 @@ class ComicSource {
       _haveWaitingTask = false;
     }
     _isSaving = true;
-    var file = File("${App.dataPath}/comic_source/$key.data");
-    if (!await file.exists()) {
-      await file.create(recursive: true);
+    try {
+      final file = File("${App.dataPath}/comic_source/$key.data");
+      await writeSnapshot(file, jsonEncode(data));
+    } finally {
+      _isSaving = false;
     }
-    await file.writeAsString(jsonEncode(data));
-    _isSaving = false;
-    if (DataSync().isEnabled) DataSync().uploadData();
+    DataSync().onSourceDataChanged();
   }
 
   Future<bool> reLogin() async {

@@ -161,6 +161,16 @@ class TestBridge(unittest.TestCase):
         data["chapters"] = [dict(ep=self.m["ep"], number=self.m["number"])]
         return self.b.route("/status/chapters", json.dumps(data | changes).encode())["chapters"]
 
+    def test_relay_without_items_never_enqueues_direct_job(self):
+        from unittest.mock import patch
+
+        with patch.object(self.b, 'enqueue') as enqueue:
+            response = self.begin()
+            self.assertEqual(response['state'], 'relay')
+            self.assertEqual(response['received'], [])
+            self.assertEqual(self.begin()['state'], 'relay')
+            enqueue.assert_not_called()
+
     def test_preflight_is_read_only_and_matches_begin(self):
         self.assertEqual(self.b.route("/libraries", b"")["chapterStatus"], 1)
         before = set(self.b.STAGE.iterdir())

@@ -24,6 +24,7 @@ class LibraryConnection {
   String get policy => switch (this['policy']) {
     'server' => 'server',
     'auto' => 'auto',
+    'relay' => 'relay',
     _ => 'ask',
   };
   void Function()? onIdentityResolved;

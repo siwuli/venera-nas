@@ -1,5 +1,37 @@
 import 'library_connection.dart';
 
+/// Decide before the source issues any potentially billable chapter tickets.
+/// The Bridge can receive a chapter manifest without image URLs for relay.
+String? preferredRelayReason(
+  LibraryConnection server,
+  String source, {
+  bool previousRejection = false,
+}) {
+  if (!server.bridge) return null;
+  if (server.policy == 'relay') return '已选择手机中转';
+  if (!server.serverDirect) return '接收服务已关闭直下';
+  if (const {'komiic', 'komiic_dual'}.contains(source.toLowerCase())) {
+    return 'Komiic 图片票据使用手机中转';
+  }
+  if (previousRejection && server.policy != 'server') {
+    return '本任务此前直下被拒，已改用手机中转';
+  }
+  return null;
+}
+
+bool rememberRelayAfterSuccess(Map state) =>
+    state['phase'] == 'failed' &&
+    const {'http_401', 'http_403'}.contains(state['error']);
+
+enum RelayDecision { allow, confirm, stop }
+
+RelayDecision relayDecision(String policy, {required bool approved}) =>
+    switch (policy) {
+      'server' => RelayDecision.stop,
+      'auto' || 'relay' => RelayDecision.allow,
+      _ => approved ? RelayDecision.allow : RelayDecision.confirm,
+    };
+
 /// Only ship the first GET. A source's failure callback remains on the device.
 /// The result never includes cookies, account authorization or scripts.
 ({Map<String, dynamic>? item, String? reason}) directImage(

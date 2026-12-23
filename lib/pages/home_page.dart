@@ -143,7 +143,9 @@ class _SyncDataWidgetState extends State<_SyncDataWidget>
           ),
           child: ListTile(
             leading: const Icon(Icons.sync),
-            title: Text('Syncing Data'.tl),
+            title: Text(DataSync().isUploading
+                ? 'Uploading WebDAV backup'.tl
+                : 'Checking WebDAV backup'.tl),
             trailing: const CircularProgressIndicator(
               strokeWidth: 2,
             ).fixWidth(18).fixHeight(18),
