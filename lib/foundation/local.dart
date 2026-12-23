@@ -300,15 +300,15 @@ class LocalManager with ChangeNotifier {
     if (res.isEmpty) {
       return '1';
     }
-    return (int.parse((res.first[0])) + 1).toString();
+    return ((int.tryParse(res.first[0].toString()) ?? 0) + 1).toString();
   }
 
   Future<void> add(LocalComic comic, [String? id]) async {
     var old = find(id ?? comic.id, comic.comicType);
-    var downloaded = comic.downloadedChapters;
-    if (old != null) {
-      downloaded.addAll(old.downloadedChapters);
-    }
+    final downloaded = {
+      ...comic.downloadedChapters,
+      ...?old?.downloadedChapters,
+    }.toList();
     _db.execute(
       'INSERT OR REPLACE INTO comics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
       [
@@ -508,7 +508,9 @@ class LocalManager with ChangeNotifier {
   }
 
   void completeTask(DownloadTask task) {
-    if (task is! NasTask) add(task.toLocalComic());
+    if (task is! NasTask && task is! LibraryDownloadTask) {
+      add(task.toLocalComic());
+    }
     downloadingTasks.remove(task);
     notifyListeners();
     saveCurrentDownloadingTasks();
@@ -590,6 +592,30 @@ class LocalManager with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Offline books are a compact list, so insertion or removal before the
+  /// current book must preserve reading position using its stable chapter ID.
+  void remapOfflineHistory(
+    String id,
+    List<String> previous,
+    List<String> next,
+  ) {
+    if (previous.isEmpty || next.isEmpty) return;
+    final history = HistoryManager().find(id, ComicType.local);
+    if (history == null) return;
+    final positions = {for (final (i, key) in next.indexed) key: i + 1};
+    int remap(int i) =>
+        i > 0 && i <= previous.length ? positions[previous[i - 1]] ?? 0 : 0;
+    final ep = remap(history.ep);
+    if (ep == 0) history.page = 1;
+    history.ep = ep.clamp(1, next.length);
+    history.readEpisode = history.readEpisode
+        .map((e) => remap(int.tryParse(e) ?? 0))
+        .where((n) => n > 0)
+        .map((n) => '$n')
+        .toSet();
+    HistoryManager().addHistory(history);
+  }
+
   void deleteComicChapters(LocalComic c, List<String> chapters) {
     if (chapters.isEmpty) {
       return;
@@ -597,7 +623,28 @@ class LocalManager with ChangeNotifier {
     var newDownloadedChapters = c.downloadedChapters
         .where((e) => !chapters.contains(e))
         .toList();
-    if (newDownloadedChapters.isNotEmpty) {
+    if (c.comicType == ComicType.local &&
+        c.id.startsWith('offline-') &&
+        c.chapters != null) {
+      if (newDownloadedChapters.isEmpty) {
+        deleteComic(c);
+        return;
+      }
+      final previous = c.chapters!.allChapters;
+      final keep = newDownloadedChapters.toSet();
+      final next = Map<String, String>.from(previous)
+        ..removeWhere((key, value) => !keep.contains(key));
+      _db.execute(
+        'UPDATE comics SET downloadedChapters = ?, chapters = ? WHERE id = ? AND comic_type = ?;',
+        [
+          jsonEncode(next.keys.toList()),
+          jsonEncode(ComicChapters(next)),
+          c.id,
+          c.comicType.value,
+        ],
+      );
+      remapOfflineHistory(c.id, previous.keys.toList(), next.keys.toList());
+    } else if (newDownloadedChapters.isNotEmpty) {
       _db.execute(
         'UPDATE comics SET downloadedChapters = ? WHERE id = ? AND comic_type = ?;',
         [jsonEncode(newDownloadedChapters), c.id, c.comicType.value],

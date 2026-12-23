@@ -255,7 +255,12 @@ class _DownloadTaskTileState extends State<_DownloadTaskTile> {
             ),
             clipBehavior: Clip.antiAlias,
             child: widget.task.cover == null
-                ? null
+                ? widget.task is LibraryDownloadTask
+                      ? const Icon(
+                          Icons.download_for_offline_outlined,
+                          size: 32,
+                        )
+                      : null
                 : Image(
                     image: CachedImageProvider(widget.task.cover!),
                     filterQuality: FilterQuality.medium,

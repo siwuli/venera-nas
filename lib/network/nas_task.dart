@@ -362,10 +362,8 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
       check(run);
     }
 
-    final dir = [
-      dest.prefix,
-      dest.relative,
-    ].where((s) => s.isNotEmpty).join('/');
+    Nas.rememberPath(dest, source.key, id);
+    final dir = dest.davDirectory;
     final preflight = ChapterPreflight(
       server: server,
       completed: completedEpisodes,

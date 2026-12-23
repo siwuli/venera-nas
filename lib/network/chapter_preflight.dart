@@ -98,6 +98,48 @@ class ChapterPreflight {
     _batch.addAll(checked);
   }
 
+  /// Read-only preview. Never call /finish, poll running jobs, or load pages.
+  /// Execution repeats the check because the filesystem may change in the UI.
+  Future<Map<String, String>> snapshot() async {
+    final result = <String, String>{};
+    if (server.bridge && server.chapterStatus) {
+      for (var start = 0; start < chapters.length; start += 128) {
+        await _query(start);
+        for (final entry in _batch.entries) {
+          if (entry.value.state != 'missing') {
+            result[entry.key] = entry.value.state;
+          }
+        }
+      }
+      _batch.clear();
+      return result;
+    }
+    if (server.bridge && !server.indexed) throw '当前接收服务不支持章节核对';
+    final files = server.bridge
+        ? await _legacyFiles()
+        : await server.davBookNames(davDirectory);
+    final names = files
+        .where((e) => server.bridge || e.toLowerCase().endsWith('.cbz'))
+        .map((e) => e.replaceFirst(RegExp(r'\.cbz$', caseSensitive: false), ''))
+        .toSet();
+    final suffixes = <String>{};
+    for (final name in names) {
+      final suffix = RegExp(r'\[([0-9a-f]{16})\]$').firstMatch(name);
+      if (suffix != null) suffixes.add(suffix[1]!);
+    }
+    for (final chapter in chapters) {
+      final hash = server.bridge
+          ? bridgeKey(chapter.ep).substring(0, 16)
+          : tag(chapter.ep);
+      if (source == 'jm'
+          ? names.contains(chapter.number.toString().padLeft(2, '0'))
+          : suffixes.contains(hash)) {
+        result[chapter.ep] = 'done';
+      }
+    }
+    return result;
+  }
+
   Future<T?> loadIfMissing<T extends Object>(
     int index,
     String title, {

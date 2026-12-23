@@ -96,7 +96,25 @@ class Nas {
     await tmp.writeAsString(jsonEncode(server.data), flush: true);
     await tmp.rename(_file.path);
     if (previous == null || !server.sameStorage(previous)) {
-      appdata.implicitData.removeWhere((k, v) => k.startsWith('nas'));
+      final data = appdata.implicitData;
+      final archives = Map<String, dynamic>.from(data['nasServerPaths'] ?? {});
+      if (previous != null) {
+        archives[previous.cacheScope] = {
+          for (final k in ['nasPathHistory', 'nasDestinations'])
+            if (data[k] is Map) k: data[k],
+        };
+      }
+      data.removeWhere((k, v) => k.startsWith('nas'));
+      final restored = archives.remove(server.cacheScope);
+      if (restored is Map) {
+        for (final k in ['nasPathHistory', 'nasDestinations']) {
+          if (restored[k] is Map) data[k] = restored[k];
+        }
+      }
+      while (archives.length > 8) {
+        archives.remove(archives.keys.first);
+      }
+      data['nasServerPaths'] = archives;
       appdata.writeImplicitData();
     }
     current?.close();
@@ -124,12 +142,48 @@ class Nas {
     return entry is Map ? NasPath.fromJson(entry) : null;
   }
 
+  static bool otherServerHas(String source, String id) {
+    final archives = appdata.implicitData['nasServerPaths'];
+    if (archives is! Map) return false;
+    return archives.values.whereType<Map>().any(
+      (entry) => entry.values.whereType<Map>().any(
+        (map) => map.containsKey('$source:$id'),
+      ),
+    );
+  }
+
+  static List<NasPath> knownPaths(String source, String id) {
+    final saved = appdata.implicitData['nasPathHistory'];
+    final entries = saved is Map ? saved['$source:$id'] : null;
+    return [
+      if (destinationFor(source, id) case final previous?) previous,
+      if (entries is List) ...entries.whereType<Map>().map(NasPath.fromJson),
+    ];
+  }
+
+  static void rememberPath(NasPath path, String source, String id) {
+    final history = Map<String, dynamic>.from(
+      appdata.implicitData['nasPathHistory'] ?? {},
+    );
+    final paths = <String, NasPath>{path.locationKey: path};
+    for (final previous in knownPaths(source, id)) {
+      paths.putIfAbsent(previous.locationKey, () => previous);
+    }
+    history['$source:$id'] = paths.values
+        .take(8)
+        .map((e) => e.toJson())
+        .toList();
+    appdata.implicitData['nasPathHistory'] = history;
+    appdata.writeImplicitData();
+  }
+
   static Future<void> record(
     String title,
     NasPath path,
     String source,
     String id,
   ) async {
+    rememberPath(path, source, id);
     final paths = Map<String, dynamic>.from(
       appdata.implicitData['nasDestinations'] ?? {},
     );
@@ -249,6 +303,13 @@ class NasPath {
     this.label = '',
   ]);
   String get relative => [sub, series].where((s) => s.isNotEmpty).join('/');
+  String get davDirectory =>
+      [prefix, relative].where((s) => s.isNotEmpty).join('/');
+  String get locationKey =>
+      currentIsBridge ? jsonEncode([root, relative]) : davDirectory;
+  bool get currentIsBridge => Nas.current?.bridge == true;
+  String get targetLabel =>
+      currentIsBridge ? display : 'WebDAV / $davDirectory';
   String get display => [
     label.isEmpty ? root : label,
     relative,

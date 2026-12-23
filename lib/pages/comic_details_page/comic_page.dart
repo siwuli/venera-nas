@@ -1,5 +1,8 @@
 import 'package:venera/network/nas.dart';
 import 'chapter_selection.dart';
+import 'package:venera/network/chapter_preflight.dart';
+import 'package:venera/network/library_offline.dart';
+import 'package:venera/pages/library_page.dart';
 import 'package:venera/network/nas_library.dart';
 import 'package:venera/network/library_models.dart';
 import 'dart:async';
@@ -87,6 +90,12 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
 
   List<LibraryBook>? _libraryBooks;
   NasPath? _originalPath;
+  @override
+  NasPath? get originalDestination => _originalPath;
+  @override
+  String? get knownSeriesId => _librarySeriesId;
+  @override
+  List<LibraryBook>? get knownLibraryBooks => _libraryBooks;
   bool _checkingLibrary = true;
   int _lookup = 0;
   bool _lookupFailed = false;
@@ -188,13 +197,19 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
   Set<int> get _downloadedChapterIndexes {
     if (Nas.local) {
       final saved = LocalManager().find(comic.id, comic.comicType);
-      if (saved == null) return {};
-      if (comic.chapters == null) return {0};
-      final have = saved.downloadedChapters.toSet();
-      return {
-        for (final (i, ep) in comic.chapters!.ids.indexed)
-          if (have.contains(ep)) i,
+      final have = saved?.downloadedChapters.toSet() ?? <String>{};
+      final ids = comic.chapters?.ids.toList() ?? [''];
+      final result = <int>{
+        for (final (i, ep) in ids.indexed)
+          if (saved != null && (comic.chapters == null || have.contains(ep))) i,
       };
+      final offline = offlineSaved;
+      if (offline.isNotEmpty) {
+        for (final e in mappedBooks.entries) {
+          if (offline.contains(offlineChapterId(e.value.id))) result.add(e.key);
+        }
+      }
+      return result;
     }
     final books = _libraryBooks;
     if (books == null || books.isEmpty) return const {};
@@ -236,7 +251,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
               ? '已下载到手机'
               : '已入库'
         : partial
-        ? '有新章节'
+        ? '部分已下载'
         : Nas.current?.davOnly == true && !Nas.local
         ? 'WebDAV · 下载前核对章节'
         : '未下载';
@@ -652,16 +667,32 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
         : _libraryBooks != null;
     final complete = known && missingChapters == 0;
     final partial = known && missingChapters > 0;
-    final hideDownload = complete;
+    final hideDownload = complete && Nas.local;
     final downloadLabel = _filling
         ? '正在核对'
         : partial
-        ? '补齐 $missingChapters 章'
+        ? '选择补齐 $missingChapters 章'
+        : complete
+        ? '查看下载位置'
         : Nas.downloadLabel;
     return SliverLazyToBoxAdapter(
       child: Column(
         children: [
           _libraryStatus(complete, partial, missingChapters),
+          if (_librarySeriesId != null && _libraryBooks?.isNotEmpty == true)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => context.to(
+                  () => LibrarySeriesPage(
+                    seriesId: _librarySeriesId!,
+                    title: comic.title,
+                  ),
+                ),
+                icon: const Icon(Icons.download_for_offline_outlined),
+                label: const Text('从漫画库下载到手机'),
+              ),
+            ),
           ListView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1177,11 +1208,23 @@ class _ActionButton extends StatelessWidget {
 }
 
 class _SelectDownloadChapter extends StatelessWidget {
-  const _SelectDownloadChapter(this.eps, this.finishSelect, this.downloadedEps);
+  const _SelectDownloadChapter(
+    this.eps,
+    this.finishSelect,
+    this.downloadedEps, {
+    required this.labels,
+    required this.elsewhere,
+    required this.destination,
+    required this.selectMissing,
+  });
+  final Map<int, String> labels;
+  final Set<int> elsewhere;
+  final String destination;
+  final bool selectMissing;
 
   final List<String> eps;
   final void Function(List<int>) finishSelect;
-  final List<int> downloadedEps;
+  final Set<int> downloadedEps;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -1191,7 +1234,11 @@ class _SelectDownloadChapter extends StatelessWidget {
     ),
     body: ChapterSelection(
       titles: eps,
-      downloaded: downloadedEps.toSet(),
+      downloaded: downloadedEps,
+      labels: labels,
+      elsewhere: elsewhere,
+      destination: destination,
+      selectMissing: selectMissing,
       onConfirm: (chapters) {
         finishSelect(chapters);
         context.pop();

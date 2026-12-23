@@ -1,5 +1,9 @@
 import 'dart:async';
 import 'local_comics_page.dart';
+import 'comic_details_page/chapter_selection.dart';
+import 'package:venera/foundation/local.dart';
+import 'package:venera/network/download.dart';
+import 'package:venera/network/library_offline.dart';
 import 'webdav_library.dart';
 
 import 'package:flutter/material.dart';
@@ -510,6 +514,74 @@ class LibrarySeriesPage extends StatefulWidget {
 }
 
 class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
+  late final _server = Nas.current;
+  String get _localId =>
+      offlineSeriesId(_server?.cacheScope ?? '', widget.seriesId);
+  LocalComic? get _offline => LocalManager().find(_localId, ComicType.local);
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    LocalManager().removeListener(_changed);
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final series = _series;
+    final server = _server;
+    if (series == null || server == null || server != Nas.current) return;
+    final manager = LocalManager();
+    final snapshot = List<LibraryBook>.of(_books);
+    final saved = _offline?.downloadedChapters.toSet() ?? <String>{};
+    final locked = <int>{};
+    final labels = <int, String>{};
+    for (final (i, book) in snapshot.indexed) {
+      if (saved.contains(offlineChapterId(book.id))) {
+        locked.add(i);
+        labels[i] = '手机已下载';
+      } else if (book.id.isEmpty || book.pages <= 0 || book.pages > 5000) {
+        locked.add(i);
+        labels[i] = '页数不可用，请刷新漫画库';
+      } else {
+        labels[i] = '${book.pages} 页';
+      }
+    }
+    final selected = await Navigator.of(context).push<List<int>>(
+      MaterialPageRoute(
+        builder: (ctx) => Scaffold(
+          appBar: AppBar(title: const Text('下载到手机')),
+          body: ChapterSelection(
+            titles: [for (final b in snapshot) b.nameLabel],
+            downloaded: locked,
+            labels: labels,
+            destination: '${series.name} · 从漫画库下载',
+            onConfirm: (indices) => Navigator.of(ctx).pop(indices),
+          ),
+        ),
+      ),
+    );
+    if (!mounted ||
+        selected == null ||
+        selected.isEmpty ||
+        server != Nas.current ||
+        manager.isDownloading(_localId, ComicType.local)) {
+      return;
+    }
+    manager.addTask(
+      LibraryDownloadTask(
+        server.cacheScope,
+        widget.seriesId,
+        series.name,
+        series.authors,
+        [for (final i in selected) snapshot[i].id],
+      ),
+    );
+    context.showMessage(message: '已加入手机下载队列，完成后可在「本地」阅读');
+  }
+
   int _generation = 0;
   LibrarySeries? _series;
   List<LibraryBook> _books = [];
@@ -519,6 +591,7 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
   @override
   void initState() {
     super.initState();
+    LocalManager().addListener(_changed);
     _load();
   }
 
@@ -537,6 +610,8 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
       _error = null;
     });
     try {
+      if (server != _server) throw '服务器已切换，请重新打开漫画';
+      if (server.identity.isEmpty) await server.libraries();
       final res = await server.seriesDetail(widget.seriesId);
       if (!mounted || gen != _generation) return;
       if (server != Nas.current) throw '服务器已切换，请重新打开漫画';
@@ -630,6 +705,9 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
   ) {
     final series = _series;
     final next = nextLibraryBook(_books);
+    final offline = _offline;
+    final saved = offline?.downloadedChapters.toSet() ?? <String>{};
+    final busy = LocalManager().isDownloading(_localId, ComicType.local);
     final children = <Widget>[];
     if (series != null) {
       children.add(
@@ -718,6 +796,23 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
             ),
           ),
         );
+        children.add(const SizedBox(height: 8));
+        children.add(
+          OutlinedButton.icon(
+            onPressed: busy || _server != Nas.current ? null : _save,
+            icon: const Icon(Icons.download_outlined),
+            label: Text(busy ? '正在下载到手机' : '下载到手机 · 选择章节'),
+          ),
+        );
+        if (offline != null) {
+          children.add(
+            TextButton.icon(
+              onPressed: offline.read,
+              icon: const Icon(Icons.offline_pin_outlined),
+              label: Text('打开本地副本 · ${saved.length} 章'),
+            ),
+          );
+        }
         children.add(const SizedBox(height: 18));
       }
     }
@@ -734,7 +829,13 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
       );
     } else {
       for (final book in _books) {
-        children.add(_BookTile(book: book, onTap: () => _open(book)));
+        children.add(
+          _BookTile(
+            book: book,
+            offline: saved.contains(offlineChapterId(book.id)),
+            onTap: () => _open(book),
+          ),
+        );
       }
     }
     return children;
@@ -742,7 +843,12 @@ class _LibrarySeriesPageState extends State<LibrarySeriesPage> {
 }
 
 class _BookTile extends StatelessWidget {
-  const _BookTile({required this.book, required this.onTap});
+  const _BookTile({
+    required this.book,
+    required this.onTap,
+    required this.offline,
+  });
+  final bool offline;
 
   final LibraryBook book;
   final VoidCallback onTap;
@@ -775,7 +881,12 @@ class _BookTile extends StatelessWidget {
                 book.completed ? colors.primary : colors.onSurfaceVariant,
               ),
             ),
-      trailing: const Icon(Icons.chevron_right),
+      trailing: offline
+          ? Tooltip(
+              message: '手机已下载',
+              child: Icon(Icons.offline_pin_outlined, color: colors.primary),
+            )
+          : const Icon(Icons.chevron_right),
       onTap: onTap,
     );
   }

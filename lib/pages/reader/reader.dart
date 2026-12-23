@@ -35,6 +35,7 @@ import 'package:venera/foundation/res.dart';
 import 'package:venera/network/images.dart';
 import 'package:venera/network/library_models.dart';
 import 'package:venera/network/nas.dart';
+import 'package:venera/network/library_offline.dart';
 import 'package:venera/network/nas_library.dart';
 import 'package:venera/pages/settings/settings_page.dart';
 import 'package:venera/utils/clipboard_image.dart';

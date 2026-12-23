@@ -72,6 +72,30 @@ ChapterPreflight plan(LibraryConnection server, int count) => ChapterPreflight(
 );
 
 Future<void> main() async {
+  final preview = MockServer()
+    ..completed.addAll(['ep0', 'ep128'])
+    ..running = 'ep1'
+    ..ready = 'ep2';
+  final result = await plan(preview, 130).snapshot();
+  check(
+    preview.batches == 2 &&
+        preview.finishes == 0 &&
+        result.length == 4 &&
+        result['ep0'] == 'done' &&
+        result['ep1'] == 'queued' &&
+        result['ep2'] == 'ready' &&
+        result['ep128'] == 'done' &&
+        !result.containsKey('ep4'),
+    'selection preview batches, no finish or ticket side effects',
+  );
+  preview.corrupt = true;
+  var rejected = false;
+  try {
+    await plan(preview, 1).snapshot();
+  } catch (_) {
+    rejected = true;
+  }
+  check(rejected, 'reject malformed preview');
   final server = MockServer();
   final calls = <String>[];
   var skipped = 0, paused = false;
@@ -214,6 +238,11 @@ Future<void> main() async {
     await r.response.close();
   });
   try {
+    final previewDav = await plan(dav, 2).snapshot();
+    check(
+      previewDav.length == 1 && previewDav['ep0'] == 'done',
+      'WebDAV preview binds renamed chapter by tag',
+    );
     await run(one);
     check(calls.isEmpty, 'WebDAV HEAD hits before tickets');
     code = 404;

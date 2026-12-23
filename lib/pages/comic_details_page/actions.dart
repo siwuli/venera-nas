@@ -133,63 +133,272 @@ abstract mixin class _ComicPageActions {
 
   void onReadEnd();
 
+  NasPath? get originalDestination;
+  List<LibraryBook>? get knownLibraryBooks;
+  String? get knownSeriesId;
+
+  Set<String> get offlineSaved {
+    final server = Nas.current;
+    final series = knownSeriesId;
+    if (server == null || series == null) return {};
+    return LocalManager()
+            .find(offlineSeriesId(server.cacheScope, series), ComicType.local)
+            ?.downloadedChapters
+            .toSet() ??
+        {};
+  }
+
+  Map<int, LibraryBook> get mappedBooks {
+    final result = <int, LibraryBook>{};
+    final ambiguous = <int>{};
+    for (final book in knownLibraryBooks ?? const <LibraryBook>[]) {
+      final i = book.number - 1;
+      if (i < 0 || i >= (comic.chapters?.length ?? 1)) continue;
+      if (result.containsKey(i)) ambiguous.add(i);
+      result[i] = book;
+    }
+    result.removeWhere((i, book) => ambiguous.contains(i));
+    return result;
+  }
+
+  bool _choosingDownload = false;
+
   void download({bool fill = false, NasPath? destination}) async {
-    if (LocalManager().isDownloading(comic.id, comic.comicType)) {
+    if (_choosingDownload) return;
+    final manager = LocalManager();
+    if (manager.isDownloading(comic.id, comic.comicType)) {
       App.rootContext.showMessage(message: "The comic is downloading".tl);
       return;
     }
-    List<String>? chosen;
-    if (fill && comic.chapters != null) {
-      chosen = missingChapterIds(comic.chapters!.ids, downloadedChapterIndexes);
-      if (chosen.isEmpty) return;
-    } else if (comic.chapters != null) {
+    _choosingDownload = true;
+    try {
+      final local = Nas.local;
+      final server = Nas.current;
+      final key = comic.sourceKey;
+      final id = comic.id;
+      final original = originalDestination;
+      final previous = Nas.knownPaths(key, id);
+      final switched =
+          !local && previous.isEmpty && Nas.otherServerHas(key, id);
+      final target = local
+          ? null
+          : destination ??
+                await Nas.choose(
+                  App.rootContext,
+                  title: Nas.seriesTitle(comicSource, id, comic.title),
+                );
+      if (!local && (target == null || server == null)) return;
+      if (server != Nas.current || local != Nas.local) return;
+
+      final ids = comic.chapters?.ids.toList() ?? [''];
+      final titles = comic.chapters?.titles.toList() ?? [comic.title];
+      final saved = manager.find(id, comic.comicType);
+      final phone = saved?.downloadedChapters.toSet() ?? <String>{};
+      final locked = <int>{};
+      final elsewhere = <int>{};
+      final labels = <int, String>{};
+      final paths = <String, NasPath>{};
+      for (final path in [original, ...previous].nonNulls) {
+        paths[path.locationKey] = path;
+      }
+      bool incomplete = false;
+      final here = <String, String>{};
+      final others = <String, String>{};
+      if (!local && target != null && server != null) {
+        final loading = showLoadingDialog(
+          App.rootContext,
+          message: '核对下载目录',
+          barrierDismissible: false,
+        );
+        try {
+          final roots = await server.libraries();
+          if (!roots.containsKey(target.root)) throw '目标库不可用';
+          Future<Map<String, String>> inspect(NasPath p) => ChapterPreflight(
+            server: server,
+            root: p.root,
+            path: p.relative,
+            davDirectory: p.davDirectory,
+            source: key,
+            id: id,
+            chapters: [
+              for (final (i, ep) in ids.indexed) (ep: ep, number: i + 1),
+            ],
+          ).snapshot();
+          if (server.bridge && !server.chapterStatus && !server.indexed) {
+            incomplete = true;
+          } else {
+            here.addAll(await inspect(target));
+            paths.remove(target.locationKey);
+            for (final p in paths.values) {
+              if (!roots.containsKey(p.root)) {
+                incomplete = true;
+                continue;
+              }
+              try {
+                final states = await inspect(p);
+                for (final ep in states.keys) {
+                  others.putIfAbsent(ep, () => p.targetLabel);
+                }
+              } catch (_) {
+                incomplete = true;
+              }
+            }
+          }
+        } finally {
+          loading.close();
+        }
+      }
+      final mapped = mappedBooks;
+      final series = knownSeriesId;
+      final offline = offlineSaved;
+      final fromLibrary = <int, String>{};
+      for (final (i, ep) in ids.indexed) {
+        final book = mapped[i];
+        final onPhone =
+            (saved != null && (comic.chapters == null || phone.contains(ep))) ||
+            (book != null && offline.contains(offlineChapterId(book.id)));
+        final state = here[ep];
+        final inLibrary = book != null && original == null && previous.isEmpty;
+        if (local && onPhone || state == 'done' || state == 'queued') {
+          locked.add(i);
+          labels[i] = local
+              ? '手机已下载'
+              : state == 'queued'
+              ? '服务器下载中'
+              : '本目录已入库';
+        } else if (local &&
+            book != null &&
+            series != null &&
+            server != null &&
+            book.id.isNotEmpty &&
+            book.pages > 0 &&
+            book.pages <= 5000) {
+          fromLibrary[i] = book.id;
+          labels[i] = '从漫画库下载 · 不请求图源';
+        } else if (state == 'ready') {
+          labels[i] = '已收齐，选中后完成入库';
+        } else if (others.containsKey(ep) || inLibrary || (!local && onPhone)) {
+          elsewhere.add(i);
+          labels[i] = others.containsKey(ep)
+              ? '其他目录已有 · ${others[ep]}'
+              : inLibrary
+              ? '漫画库已有副本'
+              : '手机已下载';
+        }
+      }
+      if (server != Nas.current || local != Nas.local) return;
       List<int>? selected;
-      final downloaded = downloadedChapterIndexes.toList()..sort();
-      await showSideBar(
-        App.rootContext,
-        _SelectDownloadChapter(
-          comic.chapters!.titles.toList(),
-          (v) => selected = v,
-          downloaded,
-        ),
-      );
-      if (selected == null || selected!.isEmpty) return;
-      chosen = selected!.map((i) => comic.chapters!.ids.elementAt(i)).toList();
-    }
-    if (Nas.local) {
-      if (!LocalManager().isDownloading(comic.id, comic.comicType)) {
-        LocalManager().addTask(
+      if (comic.chapters == null && locked.isNotEmpty) {
+        App.rootContext.showMessage(message: labels[0]!);
+        return;
+      }
+      if (comic.chapters != null) {
+        await showSideBar(
+          App.rootContext,
+          _SelectDownloadChapter(
+            titles,
+            (v) => selected = v,
+            locked,
+            labels: labels,
+            elsewhere: elsewhere,
+            destination: local ? '手机本地' : target!.targetLabel,
+            selectMissing: fill,
+          ),
+        );
+      } else {
+        selected = [0];
+      }
+      final choice = selected;
+      if (choice == null || choice.isEmpty) return;
+      final repeats = choice.where(elsewhere.contains).length;
+      if (repeats > 0 || incomplete || switched) {
+        final proceed = await showDialog<bool>(
+          context: App.rootContext,
+          builder: (ctx) => AlertDialog(
+            title: const Text('确认另存到新位置？'),
+            content: Text(
+              [
+                if (repeats > 0) '已选章节中有 $repeats 章在其他位置已有副本。',
+                if (incomplete) '部分位置无法核对，可能已有副本。',
+                if (switched) '此漫画在另一台服务器有下载记录，当前漫画库独立核对。',
+                '继续会向图源重新获取图片，可能再次消耗额度。原有文件会保留。',
+              ].join('\n'),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('继续下载'),
+              ),
+            ],
+          ),
+        );
+        if (proceed != true) return;
+      }
+      if (server != Nas.current ||
+          local != Nas.local ||
+          manager.isDownloading(id, comic.comicType)) {
+        return;
+      }
+      final copies = choice
+          .where(fromLibrary.containsKey)
+          .map((i) => fromLibrary[i]!)
+          .toList();
+      final online = choice.where((i) => !fromLibrary.containsKey(i)).toList();
+      final chosen = comic.chapters == null
+          ? null
+          : online.map((i) => ids[i]).toList();
+      if (local) {
+        if (copies.isNotEmpty) {
+          final offlineId = offlineSeriesId(server!.cacheScope, series!);
+          if (manager.isDownloading(offlineId, ComicType.local)) {
+            App.rootContext.showMessage(message: '这本漫画正在从漫画库下载');
+            return;
+          }
+          manager.addTask(
+            LibraryDownloadTask(
+              server.cacheScope,
+              series,
+              comic.title,
+              comic.findAuthor() ?? '',
+              copies,
+            ),
+          );
+          if (online.isEmpty) {
+            App.rootContext.showMessage(message: '已加入漫画库离线下载队列');
+            return;
+          }
+        }
+        manager.addTask(
           ImagesDownloadTask(
             source: comicSource,
-            comicId: comic.id,
+            comicId: id,
             comic: comic,
             chapters: chosen,
           ),
         );
-        App.rootContext.showMessage(message: '已加入手机下载队列');
-        update();
+      } else {
+        manager.addTask(
+          NasTask(
+            comicSource,
+            id,
+            comic.title,
+            target!,
+            comic: comic,
+            selected: chosen,
+          )..storageScope = server!.cacheScope,
+        );
       }
-      return;
+      App.rootContext.showMessage(message: local ? '已加入手机下载队列' : '已加入服务器下载队列');
+      update();
+    } catch (e) {
+      App.rootContext.showMessage(message: e is String ? e : '无法核对章节，请检查连接后重试');
+    } finally {
+      _choosingDownload = false;
     }
-    final folder = Nas.seriesTitle(comicSource, comic.id, comic.title);
-    final path =
-        destination ?? await Nas.choose(App.rootContext, title: folder);
-    if (path == null ||
-        LocalManager().isDownloading(comic.id, comic.comicType)) {
-      return;
-    }
-    LocalManager().addTask(
-      NasTask(
-        comicSource,
-        comic.id,
-        comic.title,
-        path,
-        comic: comic,
-        selected: chosen,
-      ),
-    );
-    App.rootContext.showMessage(message: "已加入服务器下载队列");
-    update();
   }
 
   void onTapTag(String tag, String namespace) {

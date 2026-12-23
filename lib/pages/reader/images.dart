@@ -49,6 +49,21 @@ class _ReaderImagesState extends State<_ReaderImages> {
     final chapterId = chapters?.ids.elementAtOrNull(chapter - 1);
     String? bookId;
     List<String>? images;
+    Future<List<String>?> savedImages(String? series, String book) async {
+      if (series == null || server == null) return null;
+      final local = LocalManager();
+      final id = offlineSeriesId(server.cacheScope, series);
+      final key = offlineChapterId(book);
+      final copy = local.find(id, ComicType.local);
+      if (copy == null || !copy.downloadedChapters.contains(key)) return null;
+      try {
+        final pages = await local.getImages(id, ComicType.local, key);
+        return pages.isEmpty ? null : pages;
+      } catch (_) {
+        return null;
+      }
+    }
+
     try {
       if (reader.type == ComicType.nasLibrary) {
         if (chapterId == null) throw '章节不存在';
@@ -59,10 +74,9 @@ class _ReaderImagesState extends State<_ReaderImages> {
           total = bookPageCount(detail?.books, chapterId);
         }
         if (total == 0) throw '无法获取章节页数，请检查服务器连接';
-        images = List.generate(
-          total,
-          (i) => NasLibrary.pageKey(chapterId, i + 1),
-        );
+        images =
+            await savedImages(reader.cid, chapterId) ??
+            List.generate(total, (i) => NasLibrary.pageKey(chapterId, i + 1));
       } else if (reader.type == ComicType.local ||
           LocalManager().isDownloaded(
             reader.cid,
@@ -86,10 +100,18 @@ class _ReaderImagesState extends State<_ReaderImages> {
           );
           if (book != null && book.pages > 0 && server == Nas.current) {
             bookId = book.id;
-            images = List.generate(
-              book.pages,
-              (i) => NasLibrary.pageKey(book.id, i + 1),
-            );
+            images =
+                await savedImages(
+                  NasLibrary.seriesIdForSource(
+                    reader.type.sourceKey,
+                    reader.cid,
+                  ),
+                  book.id,
+                ) ??
+                List.generate(
+                  book.pages,
+                  (i) => NasLibrary.pageKey(book.id, i + 1),
+                );
           }
         } catch (_) {
           // Library unavailable. Try the source below.

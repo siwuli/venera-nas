@@ -250,8 +250,44 @@ class _LocalFavoritesPageState extends State<_LocalFavoritesPage> {
           : Nas.seriesTitle(source, c.id, c.title);
     }
     final local = Nas.local;
+    final server = Nas.current;
     final path = local ? null : await Nas.choose(App.rootContext, title: title);
     if (!local && path == null) return;
+    if (path != null) {
+      final changed = books.where((book) {
+        final source = book.type.comicSource;
+        if (source == null) return false;
+        final target = path.forTitle(
+          Nas.seriesTitle(source, book.id, book.title),
+        );
+        final paths = Nas.knownPaths(source.key, book.id);
+        return paths.any((p) => p.locationKey != target.locationKey) ||
+            (paths.isEmpty && Nas.otherServerHas(source.key, book.id));
+      }).length;
+      if (changed > 0) {
+        final ok = await showDialog<bool>(
+          context: App.rootContext,
+          builder: (ctx) => AlertDialog(
+            title: const Text('其他位置有下载记录'),
+            content: Text(
+              '有 $changed 本漫画曾在其他目录或服务器下载。批量下载只跳过当前目录已有的章节，另存可能再次消耗图源额度。可取消后到漫画详情页逐章核对。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('继续批量下载'),
+              ),
+            ],
+          ),
+        );
+        if (ok != true) return;
+      }
+    }
+    if (server != Nas.current || local != Nas.local) return;
     int count = 0;
     for (final c in books) {
       final source = c.type.comicSource;

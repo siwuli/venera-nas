@@ -2,6 +2,7 @@ import 'cbz_stream.dart';
 import 'chapter_preflight.dart';
 import 'source_failure.dart';
 import 'bridge_transfer.dart';
+import 'library_offline.dart';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_qjs/flutter_qjs.dart' show JSInvokable;
@@ -28,6 +29,7 @@ import 'package:zip_flutter/zip_flutter.dart';
 import 'file_downloader.dart';
 
 part 'nas_task.dart';
+part 'library_download_task.dart';
 
 abstract class DownloadTask with ChangeNotifier {
   /// 0-1
@@ -66,6 +68,8 @@ abstract class DownloadTask with ChangeNotifier {
 
   static DownloadTask? fromJson(Map<String, dynamic> json) {
     switch (json["type"]) {
+      case "LibraryDownloadTask":
+        return LibraryDownloadTask.restore(json);
       case "NasTask":
         return NasTask.restore(json);
       case "ImagesDownloadTask":
