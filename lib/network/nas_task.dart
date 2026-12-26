@@ -42,7 +42,11 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
   String? relayReason;
   bool _previousRejection = false;
   bool serverRunning = false;
-  bool get canRefresh => isError && relayReason == null && _pages != null;
+  bool get canRefresh =>
+      isError &&
+      relayReason == null &&
+      _pages != null &&
+      !message.contains('上传服务器失败');
 
   void approveRelay() {
     if (!isPaused || relayReason == null || Nas.current?.policy != 'ask') {
@@ -249,33 +253,25 @@ class NasTask extends DownloadTask with _TransferSpeedMixin {
     Future<void> send(int i) async {
       check(run);
       if (received.contains(i)) return;
-      for (var attempt = 0; ; attempt++) {
-        check(run);
-        try {
-          final image = await ImageDownloader.forServer(
-            pages[i],
-            source.key,
-            id,
-            ep,
-          ).firstWhere((p) => p.imageBytes != null);
-          check(run);
-          final data = image.imageBytes!;
-          final result = await Nas.call('/page/$key/$i', data);
-          check(run);
+      final data = await relayPage(
+        page: i + 1,
+        check: () => check(run),
+        fetch: () async => (await ImageDownloader.forServer(
+          pages[i],
+          source.key,
+          id,
+          ep,
+        ).firstWhere((p) => p.imageBytes != null)).imageBytes!,
+        upload: (bytes) async {
+          final result = await Nas.call('/page/$key/$i', bytes);
           if (result['state'] != 'saved') throw '临时任务已过期，请重新开始';
-          onData(data.length);
-          received.add(i);
-          receivedPages(received.length);
-          update('手机中转 · $label · ${received.length}/${pages.length} 页');
-          break;
-        } catch (e) {
-          check(run);
-          if (attempt >= 2) {
-            throw '第 ${i + 1} 页传输失败，请重试';
-          }
-          await Future.delayed(Duration(seconds: attempt + 1));
-        }
-      }
+        },
+      );
+      check(run);
+      onData(data.length);
+      received.add(i);
+      receivedPages(received.length);
+      update('手机中转 · $label · ${received.length}/${pages.length} 页');
     }
 
     update('手机中转 · $label · 请保持应用运行');

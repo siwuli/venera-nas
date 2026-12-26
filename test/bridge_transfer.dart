@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:venera/network/bridge_transfer.dart';
 import 'package:venera/network/library_connection.dart';
 
@@ -7,6 +8,60 @@ void check(bool ok, String label) {
 }
 
 Future<void> main() async {
+  int gets = 0, puts = 0;
+  final bytes = await relayPage(
+    page: 9,
+    fetch: () async => ++gets,
+    upload: (data) async {
+      if (++puts < 3) throw TimeoutException('private');
+    },
+    check: () {},
+    backoff: Duration.zero,
+  );
+  check(gets == 1 && puts == 3 && bytes == 1, 'upload retry reuses one fetch');
+  for (final source in [true, false]) {
+    try {
+      await relayPage<int>(
+        page: 9,
+        fetch: () async {
+          if (source) throw TimeoutException('private');
+          return 7;
+        },
+        upload: (_) async => throw '服务请求失败（504），private',
+        check: () {},
+        backoff: Duration.zero,
+      );
+      throw StateError('expected failure');
+    } on String catch (e) {
+      check(
+        !e.contains('private') &&
+            e.contains('第 9 页') &&
+            (source
+                ? e.contains('图源取图失败') && e.contains('超时')
+                : e.contains('上传服务器失败') && e.contains('504')),
+        'stage and sanitized cause',
+      );
+    }
+  }
+  bool paused = false;
+  try {
+    await relayPage(
+      page: 1,
+      fetch: () async {
+        paused = true;
+        return 1;
+      },
+      upload: (_) async {
+        puts++;
+      },
+      check: () {
+        if (paused) throw 'paused';
+      },
+    );
+    throw StateError('expected cancellation');
+  } on String catch (e) {
+    check(e == 'paused' && puts == 3, 'pause before upload');
+  }
   final c = LibraryConnection({'url': 'https://bridge.invalid'});
   for (final key in ['Komiic', 'komiic', 'KOMIIC', 'komiic_dual']) {
     check(preferredRelayReason(c, key) != null, '$key skips server probe');

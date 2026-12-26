@@ -184,19 +184,65 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
       final roots = await server.libraries();
       check();
       if (scope != server.cacheScope) throw '漫画库已更换，请重新选择';
+      final tags = <String, String>{};
       final detail = storageFolder != null
-          ? await server.storageDetail(storageFolder!, roots)
+          ? await server.storageDetail(storageFolder!, roots, tags: tags)
           : await server.seriesDetail(seriesId);
       check();
       if (detail.series.id != seriesId) throw '漫画库返回的系列不匹配';
       final byId = {for (final b in detail.books) b.id: b};
       if (byId.length != detail.books.length) throw '服务器返回重复章节编号';
-      final layout = await OfflineLayout.open(
-        manager.path,
-        detail.series,
-        id,
-        existing: manager.find(id, comicType)?.directory,
-      );
+      var old = manager.find(id, comicType);
+      final mapping = storageFolder == null
+          ? null
+          : manager.mappings
+                .plan(server, roots, manager.path)
+                .where((m) => m.includes(storageFolder!))
+                .firstOrNull;
+      // A tap can arrive before background discovery reaches this series.
+      // Check this one directory before creating a duplicate "(2)" folder.
+      if (mapping != null &&
+          old == null &&
+          await Directory(mapping.local).exists()) {
+        final folder = storageFolder!;
+        final dir = await mapping.directory(folder);
+        if (await dir.exists()) {
+          final scanner = MappingScanner(
+            server,
+            mapping,
+            check: check,
+            status: (_) {},
+          );
+          await for (final found in scanner.scan(onlyFolder: folder)) {
+            check();
+            manager.indexFolder(mapping, found, title, task: this);
+          }
+          check();
+          if (scanner.errors > 0 || scanner.unreadable > 0) {
+            throw '无法核对本地文件，请先检查目录权限';
+          }
+          if (scanner.foreign > 0) throw '该目录属于其他漫画库，请检查目录映射';
+          old = manager.find(id, comicType);
+        }
+      }
+      final mapped =
+          mapping != null && (old == null ? !mapping.automatic : old.isMapped);
+      if (!mapped && old?.isMapped == true) throw '请先恢复目录映射，再补下载';
+      final layout = mapped
+          ? OfflineLayout.mapped(
+              await mapping.directory(storageFolder!, create: true),
+              id,
+            )
+          : await OfflineLayout.open(
+              manager.path,
+              detail.series,
+              id,
+              existing: old?.directory,
+            );
+      if (old?.isMapped == true && layout.relative != old!.directory) {
+        throw '映射已更改，请先重新扫描';
+      }
+      final external = mapped || documentPath(layout.base.path);
       _folder = layout.relative;
       await manager.saveCurrentDownloadingTasks();
       int threads() => downloadThreadCount(appdata.settings['downloadThreads']);
@@ -215,14 +261,14 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
         final writer = OfflineChapter(
           layout.base,
           book,
-          staging: documentPath(layout.base.path) ? Directory(_cache) : null,
+          staging: external ? Directory(_cache) : null,
         );
         final direct =
             book.cbz != false && (!server.bridge || server.originalFile);
         final archive = OriginalArchive(
           Directory(
             FilePath.join(
-              documentPath(layout.base.path) ? _cache : layout.base.path,
+              external ? _cache : layout.base.path,
               '.partial-$chapter-0',
             ),
           ),
@@ -235,7 +281,8 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
           original: direct,
         );
         final needCover = before == null || !await before.coverFile.exists();
-        ({String ext, List<int> bytes})? image;
+        final streaming = direct && external;
+        String? newCover;
         if (!packed && direct) {
           message = '正在连接 · ${output.name}';
           notifyListeners();
@@ -244,6 +291,35 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
           await archive.fetch(
             server,
             check: check,
+            document: streaming ? output : null,
+            beforePublish: () async {
+              message = '检查章节 · ${output.name}';
+              notifyListeners();
+              final image = await archive.inspect(needCover);
+              check();
+              if (needCover) {
+                newCover = await writer.cover(
+                  server,
+                  seriesId,
+                  original: image,
+                  storage: storageFolder != null,
+                );
+                _artwork = newCover;
+              }
+            },
+            onVerify: (done, total) {
+              if (run != _epoch || total <= 0) return;
+              if (done != 0 &&
+                  done != total &&
+                  clock.elapsedMilliseconds - last < 200) {
+                return;
+              }
+              last = clock.elapsedMilliseconds;
+              progress = (index + 0.9 + 0.1 * done / total) / books.length;
+              message =
+                  '校验文件 · ${index + 1}/${books.length} 章 · ${(done * 100 / total).floor()}%';
+              notifyListeners();
+            },
             progress: (saved, total, delta) {
               if (run != _epoch) return;
               onData(delta);
@@ -252,16 +328,20 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
               }
               last = clock.elapsedMilliseconds;
               progress =
-                  (index + (total > 0 ? saved / total : 0)) / books.length;
+                  (index +
+                      (total > 0 ? saved / total : 0) * (streaming ? 0.9 : 1)) /
+                  books.length;
               final size = total > 0
                   ? '${bytesToReadableString(saved)}/${bytesToReadableString(total)} · ${(saved * 100 / total).floor()}%'
                   : bytesToReadableString(saved);
-              message = '原文件直传 · ${index + 1}/${books.length} 章 · $size';
+              final phase = streaming
+                  ? (delta == 0 && saved > 0 ? '写入已下载部分' : '下载并写入')
+                  : '原文件直传';
+              message = '$phase · ${index + 1}/${books.length} 章 · $size';
               notifyListeners();
             },
           );
           check();
-          image = await archive.inspect(needCover);
         } else if (!packed) {
           await writer.save(
             server,
@@ -280,16 +360,16 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
         check();
         final artwork = !needCover
             ? before.cover
-            : await writer.cover(
-                server,
-                seriesId,
-                original: image,
-                storage: storageFolder != null,
-              );
+            : newCover ??
+                  await writer.cover(
+                    server,
+                    seriesId,
+                    storage: storageFolder != null,
+                  );
         _artwork = artwork;
         if (before == null) await manager.saveCurrentDownloadingTasks();
         check();
-        if (!packed) {
+        if (!packed && !streaming) {
           message = '正在保存 ${output.name}';
           notifyListeners();
           if (direct) {
@@ -317,6 +397,25 @@ class LibraryDownloadTask extends DownloadTask with _TransferSpeedMixin {
           chapter,
         });
         final nextKeys = catalog.keys.toList();
+        if (mapped) {
+          manager.mappings.track(id, scope, storageFolder!, layout.relative);
+          manager.mappings.assign(id, chapter, output.path);
+        }
+        if (storageFolder != null) {
+          final filename = bookId.split('/').last;
+          manager.mappings.identify(
+            id,
+            chapter,
+            scope,
+            storageFolder!,
+            storageIdentity(
+              server.bridge,
+              storageFolder!,
+              filename,
+              tags[filename],
+            ),
+          );
+        }
         await manager.add(
           LocalComic(
             id: id,

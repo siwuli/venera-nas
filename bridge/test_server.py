@@ -876,6 +876,14 @@ class TestBridge(unittest.TestCase):
             self.assertEqual(fetch(path="Books/Series/" + file)[0]["error"], 404)
         self.assertEqual(self.b.route("/library/storage/list", b'{"path":"Books/Series"}'),
                          [dict(name=book.name, directory=False, sizeBytes=len(data))])
+        self.b.save_chapters(folder, {"a"*16: dict(name=book.name, number=7)})
+        rows = self.b.route("/library/storage/list", b'{"path":"Books/Series","index":true}')
+        self.assertEqual((rows[0]["tag"],rows[0]["number"]),("a"*16,7))
+        digest = self.b.route("/library/storage/hash",json.dumps({"path":"Books/Series/"+book.name}).encode())
+        self.assertEqual(digest,dict(sizeBytes=len(data),sha256=self.b.hashlib.sha256(data).hexdigest()))
+        for path in ["Books/../other.cbz", "Books/Series/cover.jpg", "Books/Series/.hidden.cbz"]:
+            with self.assertRaises(ValueError):
+                self.b.route("/library/storage/hash",json.dumps({"path":path}).encode())
         try:
             (folder / "link.cbz").symlink_to(book)
         except OSError:

@@ -34,7 +34,8 @@ Future<void> main() async {
         res.add(
           utf8.encode('''<d:multistatus xmlns:d="DAV:">
           <d:response><d:href>/dav/series/</d:href></d:response>
-          <d:response><d:href>/dav/series/${artwork ?? '01.cbz'}</d:href></d:response>
+          <d:response><d:href>/dav/series/${artwork ?? '01.cbz'}</d:href><d:propstat><d:prop><d:getcontentlength>1234</d:getcontentlength></d:prop></d:propstat></d:response>
+          <d:response><d:href>/dav/series/.venera-0123456789abcdef-a434baf7866f991e.json</d:href></d:response>
         </d:multistatus>'''),
         );
       case 'MKCOL':
@@ -106,6 +107,18 @@ Future<void> main() async {
       await upload() && deletes == 2 && moves == 3,
       'successful MOVE does not trigger DELETE',
     );
+    final dav = LibraryConnection({...lib.data, 'mode': 'webdav'});
+    try {
+      final tags = <String, String>{};
+      final detail = await dav.storageDetail('series', {}, tags: tags);
+      check(
+        detail.books.single.id == 'series/01.cbz' &&
+            tags['01.cbz'] == '0123456789abcdef',
+        'WebDAV sidecar identifies only its archive',
+      );
+    } finally {
+      dav.close();
+    }
     Future<void> cover() => lib.putBook(
       'series',
       'cover.png',

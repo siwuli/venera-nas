@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -10,7 +11,7 @@ import 'dav_cbz.dart';
 import 'library_models.dart';
 import 'nas_paths.dart';
 
-String _safe(String raw) {
+String offlineFolderName(String raw) {
   var name = libraryFolder(raw, max: 180).replaceFirst(RegExp(r'[ .]+$'), '');
   if (RegExp(
     r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
@@ -29,8 +30,13 @@ List<String> offlineFolders(LibrarySeries series) {
       raw.length <= 24 &&
       raw.every((s) => s.isNotEmpty && !s.startsWith('.') && !s.contains(r'\'));
   return [
-    _safe(dest?['label'] ?? dest?['root'] ?? series.offlineLabel ?? '漫画库'),
-    if (usable) ...raw.map(_safe) else _safe(series.name),
+    offlineFolderName(
+      dest?['label'] ?? dest?['root'] ?? series.offlineLabel ?? '漫画库',
+    ),
+    if (usable)
+      ...raw.map(offlineFolderName)
+    else
+      offlineFolderName(series.name),
   ];
 }
 
@@ -71,6 +77,9 @@ class OfflineLayout {
   final String id;
   final Map<String, String> files;
   OfflineLayout._(this.base, this.relative, this.id, this.files);
+  OfflineLayout.mapped(Directory base, String id)
+    : this._(base, base.path, id, {});
+  bool get mapped => documentPath(relative) || p.isAbsolute(relative);
   static const marker = '.venera-offline.json';
   static Future<Map<String, String>?> _read(String base, String id) async {
     final file = File(p.join(base, marker));
@@ -297,7 +306,7 @@ class OfflineLayout {
         ? originalName.substring(0, originalName.length - 4)
         : prepared
         ? title
-        : _safe(
+        : offlineFolderName(
             title.replaceFirst(RegExp(r'\.cbz$', caseSensitive: false), ''),
           );
     if (stem.isEmpty ||
@@ -315,10 +324,11 @@ class OfflineLayout {
       final file = File(p.join(base.path, name));
       if (names.contains(name.toLowerCase()) ||
           await _kind(file.path) != FileSystemEntityType.notFound) {
+        if (mapped) throw '映射目录已有同名文件，请先重新扫描并检查冲突';
         continue;
       }
       files[key] = name;
-      await _commit();
+      if (!mapped) await _commit();
       return file;
     }
     throw '同名章节过多';
@@ -424,7 +434,7 @@ Future<void> removeArchive(File output) async {
   }
 }
 
-Stream<List<int>> _documentBytes(File file, {bool allowEmpty = false}) async* {
+Stream<Uint8List> _documentBytes(File file, {bool allowEmpty = false}) async* {
   final handle = await file.open();
   try {
     var left = await handle.length();
@@ -452,7 +462,58 @@ Future<void> _clearPending(File output, {bool verified = false}) async {
   }
 }
 
-Future<void> publishDocument(File output, Stream<List<int>> blocks) async {
+// The original download is already in the resume cache. Compare every byte
+// directly instead of computing two SHA-256 digests on the UI isolate.
+Future<bool> _matchesOriginal(
+  File original,
+  File output,
+  void Function(int, int)? progress,
+) async {
+  final source = await original.open();
+  try {
+    final length = await source.length();
+    final buffer = Uint8List(512 * 1024);
+    final words = Uint64List.view(buffer.buffer);
+    var checked = 0;
+    progress?.call(0, length);
+    await for (final chunk in _documentBytes(output)) {
+      if (checked + chunk.length > length) return false;
+      var filled = 0;
+      while (filled < chunk.length) {
+        final read = await source.readInto(buffer, filled, chunk.length);
+        if (read == 0) return false;
+        filled += read;
+      }
+      var i = 0;
+      if (chunk.offsetInBytes % 8 == 0) {
+        final other = Uint64List.view(
+          chunk.buffer,
+          chunk.offsetInBytes,
+          chunk.length ~/ 8,
+        );
+        for (var j = 0; j < other.length; j++) {
+          if (words[j] != other[j]) return false;
+        }
+        i = other.length * 8;
+      }
+      for (; i < chunk.length; i++) {
+        if (chunk[i] != buffer[i]) return false;
+      }
+      checked += chunk.length;
+      progress?.call(checked, length);
+    }
+    return checked == length && length > 0;
+  } finally {
+    await source.close();
+  }
+}
+
+Future<void> publishDocument(
+  File output,
+  Stream<List<int>> blocks, {
+  File? compareWith,
+  void Function(int, int)? onVerify,
+}) async {
   final pending = _pending(output);
   if (await pending.exists() || await output.exists()) throw '离线文件已存在';
   final token = p.basename(output.path);
@@ -466,24 +527,30 @@ Future<void> publishDocument(File output, Stream<List<int>> blocks) async {
     final created = await output.create(exclusive: true);
     var fullyWritten = false;
     var closeReportedFailure = false;
-    Future<Digest> write() async {
+    Future<Digest?> write() async {
       final sink = await created.open(mode: FileMode.writeOnly);
       try {
         phase = '写入 CBZ';
         Stream<List<int>> transfer() async* {
           await for (final block in blocks) {
-            for (int offset = 0; offset < block.length; offset += 256 * 1024) {
+            const size = 512 * 1024;
+            for (int offset = 0; offset < block.length; offset += size) {
               await sink.writeFrom(
                 block,
                 offset,
-                (offset + 256 * 1024).clamp(0, block.length),
+                (offset + size).clamp(0, block.length),
               );
             }
             yield block;
           }
         }
 
-        final digest = await sha256.bind(transfer()).single;
+        Digest? digest;
+        if (compareWith == null) {
+          digest = await sha256.bind(transfer()).single;
+        } else {
+          await transfer().drain<void>();
+        }
         fullyWritten = true;
         phase = '关闭 CBZ';
         return digest;
@@ -503,7 +570,7 @@ Future<void> publishDocument(File output, Stream<List<int>> blocks) async {
       }
     }
 
-    late Digest expected;
+    late Digest? expected;
     try {
       expected = await write();
     } catch (_) {
@@ -512,8 +579,11 @@ Future<void> publishDocument(File output, Stream<List<int>> blocks) async {
       rethrow;
     }
     phase = closeReportedFailure ? '关闭 CBZ 报错，重新打开并回读' : '回读 CBZ';
-    final actual = await sha256.bind(_documentBytes(File(output.path))).single;
-    if (actual != expected) {
+    final reopened = File(output.path);
+    final verified = compareWith == null
+        ? await sha256.bind(_documentBytes(reopened)).single == expected
+        : await _matchesOriginal(compareWith, reopened, onVerify);
+    if (!verified) {
       throw closeReportedFailure
           ? '关闭 CBZ 报错，回读校验失败，已保留原始页面'
           : 'CBZ 回读校验失败，已保留原始页面';
@@ -590,7 +660,10 @@ Future<bool> chapterPacked(
           .createTemp('verify-cbz-');
   try {
     final copy = File(p.join(temp.path, 'check.cbz'));
-    await _documentBytes(output, allowEmpty: true).pipe(copy.openWrite());
+    await _documentBytes(
+      output,
+      allowEmpty: true,
+    ).cast<List<int>>().pipe(copy.openWrite());
     if (await copy.length() != 0) {
       final path = copy.path;
       if (await Isolate.run(() => _validChapter(path, pages, original))) {
@@ -606,7 +679,7 @@ Future<bool> chapterPacked(
 }
 
 Future<void> _copyDocument(File src, File dst) async {
-  await _documentBytes(src).pipe(dst.openWrite());
+  await _documentBytes(src).cast<List<int>>().pipe(dst.openWrite());
 }
 
 Future<void> clearOfflineCache(

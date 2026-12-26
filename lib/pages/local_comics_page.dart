@@ -422,15 +422,18 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
                       });
                     },
                   ),
-                  CheckboxListTile(
-                    title: Text("Also remove files on disk".tl),
-                    value: removeComicFile,
-                    onChanged: (v) {
-                      state(() {
-                        removeComicFile = !removeComicFile;
-                      });
-                    },
-                  ),
+                  if (comics.any((c) => c.isMapped))
+                    const ListTile(title: Text('映射的漫画仅从书库移除，保留原文件。')),
+                  if (comics.any((c) => !c.isMapped))
+                    CheckboxListTile(
+                      title: Text("Also remove files on disk".tl),
+                      value: removeComicFile,
+                      onChanged: (v) {
+                        state(() {
+                          removeComicFile = !removeComicFile;
+                        });
+                      },
+                    ),
                 ],
               ),
               actions: [

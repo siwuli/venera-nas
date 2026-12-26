@@ -867,6 +867,7 @@ def route(path, b):
             "chapterStatus": 1,
             "transferStatus": 1,
             "originalFile": 1,
+            "storageIndex": 1,
             "maxDownloadThreads": MAX_THREADS,
             "direct": bool(C.get("direct", True)),
             "ticketHeaders": ["x-image-ticket"],
@@ -877,7 +878,17 @@ def route(path, b):
             },
         }
     if path == "/library/storage/list":
-        return storage_list(json.loads(b)["path"])
+        query = json.loads(b)
+        return storage_list(query["path"], query.get("index") is True)
+    if path == "/library/storage/hash":
+        stream, size, tag = original_book(json.loads(b)["path"])
+        with stream:
+            before = os.fstat(stream.fileno())
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            after = os.fstat(stream.fileno())
+            require(before.st_size == after.st_size == size and
+                    before.st_mtime_ns == after.st_mtime_ns)
+        return {"sizeBytes": size, "sha256": digest}
     if path == "/library/storage/cover":
         folder = storage_path(json.loads(b)["path"])
         for item in folder.iterdir():
@@ -1165,9 +1176,16 @@ def storage_path(relative):
     return file
 
 
-def storage_list(relative):
+def storage_list(relative, index=False):
     folder = storage_path(relative)
     require(folder.is_dir())
+    tags = {}
+    if index:
+        try:
+            tags = {row["name"]: (tag, row["number"])
+                    for tag, row in read_chapters(folder).items()}
+        except (ValueError, KeyError, TypeError, OSError):
+            pass  # A damaged optional index must not hide readable CBZs.
     entries = []
     for item in folder.iterdir():
         name = item.name
@@ -1178,7 +1196,10 @@ def storage_list(relative):
         if item.is_dir():
             entries.append(dict(name=name, directory=True))
         elif item.suffix.lower() == ".cbz" and item.is_file():
-            entries.append(dict(name=name, directory=False, sizeBytes=item.stat().st_size))
+            entry = dict(name=name, directory=False, sizeBytes=item.stat().st_size)
+            if name in tags:
+                entry["tag"], entry["number"] = tags[name]
+            entries.append(entry)
     return sorted(entries, key=lambda row: (not row["directory"], row["name"]))
 
 

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'dav_cbz.dart';
 import 'library_connection.dart';
@@ -9,6 +10,29 @@ import 'library_models.dart';
 import 'offline_layout.dart';
 
 const _maxFile = 1024 * 1024 * 1024;
+
+// Coalesce small TLS reads before crossing the Android document provider.
+// Backpressure bounds memory even when the card is slower than the network.
+Stream<Uint8List> _blocks(Stream<List<int>> input) async* {
+  const size = 512 * 1024;
+  var block = Uint8List(size);
+  var used = 0;
+  await for (final bytes in input) {
+    var pos = 0;
+    while (pos < bytes.length) {
+      final n = (bytes.length - pos).clamp(0, size - used);
+      block.setRange(used, used + n, bytes, pos);
+      pos += n;
+      used += n;
+      if (used == size) {
+        yield block;
+        block = Uint8List(size);
+        used = 0;
+      }
+    }
+  }
+  if (used > 0) yield Uint8List.sublistView(block, 0, used);
+}
 
 /// A paused transfer consists of one byte prefix and its representation
 /// validator. Never join ranges from different versions of a book.
@@ -23,6 +47,9 @@ class OriginalArchive {
     LibraryConnection server, {
     required void Function() check,
     required void Function(int saved, int total, int delta) progress,
+    File? document,
+    Future<void> Function()? beforePublish,
+    void Function(int, int)? onVerify,
   }) async {
     check();
     if (book.sizeBytes > _maxFile) throw '原文件超过 1 GiB';
@@ -125,34 +152,61 @@ class OriginalArchive {
           await res.listen(null).cancel();
           rethrow;
         }
-        var saved = start;
-        late RandomAccessFile out;
-        try {
-          progress(saved, total, 0);
-          out = await file.open(mode: FileMode.writeOnlyAppend);
-        } catch (_) {
-          await res.listen(null).cancel();
-          rethrow;
-        }
-        try {
-          if (await out.length() != start) {
-            await out.truncate(start);
-            await out.setPosition(start);
-          }
-          await for (final bytes in res.timeout(const Duration(seconds: 45))) {
-            check();
-            saved += bytes.length;
-            if (saved > _maxFile || (total > 0 && saved > total)) {
-              throw '原文件超出预期长度';
+        var consumed = false;
+        Stream<List<int>> receive() async* {
+          var saved = start;
+          progress(document == null ? saved : 0, total, 0);
+          if (document != null && start > 0) {
+            var copied = 0;
+            await for (final b in _blocks(file.openRead(0, start))) {
+              check();
+              yield b;
+              copied += b.length;
+              progress(copied, total, 0);
             }
-            await out.writeFrom(bytes);
-            progress(saved, total, bytes.length);
+          }
+          final out = await file.open(mode: FileMode.writeOnlyAppend);
+          try {
+            if (await out.length() != start) {
+              await out.truncate(start);
+              await out.setPosition(start);
+            }
+            consumed = true;
+            final stream = res.timeout(const Duration(seconds: 45));
+            await for (final bytes
+                in document == null ? stream : _blocks(stream)) {
+              check();
+              saved += bytes.length;
+              if (saved > _maxFile || (total > 0 && saved > total)) {
+                throw '原文件超出预期长度';
+              }
+              await out.writeFrom(bytes);
+              if (document != null) yield bytes;
+              progress(saved, total, bytes.length);
+            }
+          } finally {
+            await out.close();
+          }
+          check();
+          if (saved == 0 || (total > 0 && total != saved)) throw '传输中断，请继续下载';
+          await beforePublish?.call();
+          check();
+        }
+
+        try {
+          if (document == null) {
+            await receive().drain<void>();
+          } else {
+            await publishDocument(
+              document,
+              receive(),
+              compareWith: file,
+              onVerify: onVerify,
+            );
           }
         } finally {
-          await out.close();
+          if (!consumed) await res.listen(null).cancel();
         }
-        check();
-        if (saved == 0 || (total > 0 && total != saved)) throw '传输中断，请继续下载';
         return;
       }
     } on TimeoutException {
@@ -183,7 +237,11 @@ class OriginalArchive {
       throw '同名章节已存在';
     }
     if (documentPath(output.path)) {
-      await publishDocument(output, file.openRead());
+      await publishDocument(
+        output,
+        _blocks(file.openRead()),
+        compareWith: file,
+      );
     } else {
       await file.rename(output.path);
     }

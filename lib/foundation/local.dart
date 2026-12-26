@@ -1,5 +1,8 @@
 import 'dart:convert';
 import 'dart:isolate';
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:path/path.dart' as p;
+import 'package:venera/network/storage_mapping.dart';
 
 import 'package:flutter/widgets.dart' show ChangeNotifier;
 import 'package:flutter_saf/flutter_saf.dart';
@@ -82,7 +85,20 @@ class LocalComic with HistoryMixin implements Comic {
       comicType == ComicType.local &&
       RegExp(r'^offline-[a-f0-9]{64}$').hasMatch(id);
 
+  bool get isMapped =>
+      isLibraryCopy && (documentPath(directory) || p.isAbsolute(directory));
   Future<File?> archiveFor(String base, String ep) async {
+    if (isMapped) {
+      final file = LocalManager().mappings.files(id)[ep];
+      if (file == null ||
+          !p.equals(p.dirname(file), directory) ||
+          !file.toLowerCase().endsWith('.cbz') ||
+          await FileSystemEntity.isLink(file) ||
+          !await File(file).exists()) {
+        throw '找不到映射文件，请检查存储卡并重新扫描';
+      }
+      return File(file);
+    }
     if (isLibraryCopy) return OfflineLayout.lookup(base, id, ep);
     if (comicType == ComicType.local) return null;
     return OfflineLayout.lookup(
@@ -93,7 +109,9 @@ class LocalComic with HistoryMixin implements Comic {
   }
 
   String resolveDirectory(String root) =>
-      !isLibraryCopy && (directory.contains('/') || directory.contains('\\'))
+      isMapped ||
+          (!isLibraryCopy &&
+              (directory.contains('/') || directory.contains('\\')))
       ? directory
       : FilePath.join(root, directory);
 
@@ -201,6 +219,7 @@ class LocalManager with ChangeNotifier {
   }
 
   late Database _db;
+  late MappingStore mappings;
 
   /// path to the directory where all the comics are stored
   late String path;
@@ -218,6 +237,7 @@ class LocalManager with ChangeNotifier {
 
   // return error message if failed
   Future<String?> setNewPath(String newPath) async {
+    if (mappings.protects(path)) return '原目录内含映射文件，请先解除映射并从书库移除关联';
     var newDir = Directory(newPath);
     if (!await newDir.exists()) {
       return "Directory does not exist";
@@ -278,6 +298,7 @@ class LocalManager with ChangeNotifier {
 
   Future<void> init() async {
     _db = sqlite3.open('${App.dataPath}/local.db');
+    mappings = MappingStore(_db);
     _db.execute('''
       CREATE TABLE IF NOT EXISTS comics (
         id TEXT NOT NULL,
@@ -332,16 +353,89 @@ class LocalManager with ChangeNotifier {
     return ((int.tryParse(res.first[0].toString()) ?? 0) + 1).toString();
   }
 
+  String? indexFolder(
+    StorageMapping mapping,
+    ScannedFolder scan,
+    String title, {
+    DownloadTask? task,
+  }) {
+    final id = offlineSeriesId(mapping.scope, 'files:${scan.folder}');
+    if (downloadingTasks.any(
+      (t) => t != task && t.id == id && t.comicType == ComicType.local,
+    )) {
+      return '下载中';
+    }
+    final old = find(id, ComicType.local);
+    if (old != null && !old.isMapped && !p.equals(old.baseDir, scan.base)) {
+      return '其他位置已有副本';
+    }
+    final catalog = {for (final ch in scan.chapters) ch.key: ch.title};
+    final aliases = {for (final ch in scan.chapters) ch.file: ch.key};
+    final refs = mappings.files(id);
+    final previous = [
+      for (final key in old?.chapters?.ids ?? <String>[])
+        catalog.containsKey(key) ? key : aliases[refs[key]] ?? key,
+    ];
+    final keys = catalog.keys.toList();
+    if (old != null &&
+        p.equals(old.baseDir, scan.base) &&
+        listEquals(old.downloadedChapters, keys) &&
+        (scan.cover == null || old.cover == scan.cover) &&
+        (!old.isMapped ||
+            scan.chapters.every(
+              (c) =>
+                  refs[c.key] == c.file &&
+                  old.chapters?.allChapters[c.key] == c.title,
+            ))) {
+      if (mappings.syncIdentities(id, mapping.scope, scan)) notifyListeners();
+      return null;
+    }
+    final comic = LocalComic(
+      id: id,
+      title: title,
+      subtitle: '目录映射',
+      tags: const ['漫画库离线'],
+      directory: scan.base,
+      chapters: ComicChapters(catalog),
+      cover: scan.cover ?? 'cover.jpg',
+      comicType: ComicType.local,
+      downloadedChapters: keys,
+      createdAt: old?.createdAt ?? DateTime.now(),
+    );
+    _db.execute('BEGIN IMMEDIATE');
+    try {
+      mappings.clear(id);
+      mappings.track(id, mapping.scope, scan.folder, scan.base);
+      mappings.syncIdentities(id, mapping.scope, scan);
+      for (final ch in scan.chapters) {
+        mappings.assign(id, ch.key, ch.file);
+      }
+      _put(comic, id, keys);
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+    if (!listEquals(previous, keys)) remapOfflineHistory(id, previous, keys);
+    notifyListeners();
+    return null;
+  }
+
   Future<void> add(LocalComic comic, [String? id]) async {
     var old = find(id ?? comic.id, comic.comicType);
     final downloaded = {
       ...comic.downloadedChapters,
       ...?old?.downloadedChapters,
     }.toList();
+    _put(comic, id ?? comic.id, downloaded);
+    notifyListeners();
+  }
+
+  void _put(LocalComic comic, String id, List<String> downloaded) {
     _db.execute(
       'INSERT OR REPLACE INTO comics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
       [
-        id ?? comic.id,
+        id,
         comic.title,
         comic.subtitle,
         jsonEncode(comic.tags),
@@ -353,10 +447,10 @@ class LocalManager with ChangeNotifier {
         comic.createdAt.millisecondsSinceEpoch,
       ],
     );
-    notifyListeners();
   }
 
   void remove(String id, ComicType comicType) async {
+    if (comicType == ComicType.local) mappings.clear(id);
     _db.execute('DELETE FROM comics WHERE id = ? AND comic_type = ?;', [
       id,
       comicType.value,
@@ -622,6 +716,7 @@ class LocalManager with ChangeNotifier {
   }
 
   Future<void> _removeLibraryFiles(LocalComic c) async {
+    if (c.isMapped) return;
     await OfflineLayout.removeSeries(
       c.baseDir,
       c.id,
@@ -691,6 +786,11 @@ class LocalManager with ChangeNotifier {
     if (c.isLibraryCopy || c.comicType != ComicType.local) {
       for (final chapter in chapters.toSet()) {
         if (!c.downloadedChapters.contains(chapter)) continue;
+        if (c.isMapped) {
+          mappings.clear(c.id, chapter);
+          removed.add(chapter);
+          continue;
+        }
         final file = await c.archiveFor(c.baseDir, chapter);
         if (file != null) {
           await removeArchive(file);
@@ -718,6 +818,9 @@ class LocalManager with ChangeNotifier {
           c.comicType.value,
         ],
       );
+      for (final key in chapters) {
+        mappings.clear(c.id, key);
+      }
       remapOfflineHistory(c.id, previous.keys.toList(), next.keys.toList());
     } else if (newDownloadedChapters.isNotEmpty) {
       _db.execute(
@@ -774,6 +877,7 @@ class LocalManager with ChangeNotifier {
             shouldRemovedDirs.add(dir);
           }
         }
+        if (c.comicType == ComicType.local) mappings.clear(c.id);
         _db.execute('DELETE FROM comics WHERE id = ? AND comic_type = ?;', [
           c.id,
           c.comicType.value,

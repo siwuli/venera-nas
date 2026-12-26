@@ -138,6 +138,14 @@ abstract mixin class _ComicPageActions {
   List<LibraryBook>? get knownLibraryBooks;
   String? get knownSeriesId;
 
+  Map<String, SourceCopy> get sourceCopies =>
+      LocalManager().mappings.sourceCopies(
+        Nas.current?.cacheScope,
+        comic.sourceKey,
+        comic.id,
+        comic.chapters?.ids.toList() ?? [''],
+      );
+
   Set<String> get offlineSaved {
     final server = Nas.current;
     final series = knownSeriesId;
@@ -216,6 +224,7 @@ abstract mixin class _ComicPageActions {
       final titles = comic.chapters?.titles.toList() ?? [comic.title];
       final saved = manager.find(id, comic.comicType);
       final phone = saved?.downloadedChapters.toSet() ?? <String>{};
+      final linked = sourceCopies;
       final locked = <int>{};
       final elsewhere = <int>{};
       final labels = <int, String>{};
@@ -284,6 +293,7 @@ abstract mixin class _ComicPageActions {
       for (final (i, ep) in ids.indexed) {
         final book = mapped[i];
         final onPhone =
+            linked.containsKey(ep) ||
             (saved != null && (comic.chapters == null || phone.contains(ep))) ||
             (book != null && offline.contains(offlineChapterId(book.id)));
         final state = here[ep];

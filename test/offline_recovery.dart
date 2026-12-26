@@ -110,6 +110,8 @@ Future<void> main(List<String> args) async {
       throw const FileSystemException('write error');
     }
 
+    final reference = File(path.join(root.path, 'reference'));
+    await archive().pipe(reference.openWrite());
     final provider = _FailingCloseFile(book);
     await publishDocument(provider, archive());
     check(
@@ -119,6 +121,30 @@ Future<void> main(List<String> args) async {
       'close error after full write: verify and publish without retrying close',
     );
     await book.delete();
+    await publishDocument(
+      _FailingCloseFile(book),
+      reference.openRead(),
+      compareWith: reference,
+    );
+    check(
+      !partial.existsSync() && book.lengthSync() == reference.lengthSync(),
+      'direct verification handles close failure',
+    );
+    await book.delete();
+    try {
+      await publishDocument(
+        _FailingCloseFile(book, corrupt: true),
+        reference.openRead(),
+        compareWith: reference,
+      );
+      throw StateError('corruption accepted');
+    } on String catch (e) {
+      check(
+        e.contains('校验失败') && partial.existsSync(),
+        'direct verification detects same-size corruption',
+      );
+    }
+    await removeArchive(book);
     final broken = _FailingCloseFile(book, corrupt: true);
     try {
       await publishDocument(broken, archive());

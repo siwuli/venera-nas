@@ -19,7 +19,7 @@ Future<void> main() async {
   final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final base = 'http://127.0.0.1:${http.port}';
   final rng = Random(432);
-  final image = List.generate(260000, (_) => rng.nextInt(256));
+  final image = List.generate(1250001, (_) => rng.nextInt(256));
   final zip = Archive()
     ..addFile(ArchiveFile('pages/10.jpg', 1, [10]))
     ..addFile(ArchiveFile('pages/02.jpg', image.length, image))
@@ -123,15 +123,36 @@ Future<void> main() async {
           Directory(p.join(temp.path, mode)),
           book,
         );
-        Future<void> run({bool pause = false}) async {
+        final card = File(p.join(temp.path, 'card-$mode.cbz'));
+        final partial = File(p.join(temp.path, '.card-$mode.cbz.partial'));
+        var checked = 0;
+        var duringDownload = false;
+        Future<void> run({bool pause = false, bool stream = false}) async {
           var stopped = false;
           await archive.fetch(
             server,
+            document: stream ? card : null,
+            beforePublish: stream
+                ? () async {
+                    await archive.inspect(false);
+                  }
+                : null,
+            onVerify: (n, total) {
+              checked = n;
+            },
             check: () {
               if (stopped) throw 'paused';
             },
             progress: (saved, total, n) {
               if (total != data.length || saved > total) wrong = true;
+              if (stream &&
+                  n > 0 &&
+                  saved < total &&
+                  card.existsSync() &&
+                  card.lengthSync() == saved &&
+                  partial.existsSync()) {
+                duringDownload = true;
+              }
               if (pause && saved > 0) stopped = true;
             },
           );
@@ -171,13 +192,20 @@ Future<void> main() async {
           '$kind: recover and read nested originals',
         );
         try {
-          await run(pause: true);
+          await run(pause: true, stream: true);
           throw StateError('pause');
         } on String catch (e) {
           if (e != 'paused') rethrow;
         }
         final n = await archive.file.length();
-        verify(n > 0 && n < data.length, '$kind: saved prefix');
+        verify(
+          n > 0 &&
+              n < data.length &&
+              duringDownload &&
+              !card.existsSync() &&
+              !partial.existsSync(),
+          '$kind: writes during transfer, pause retains only cache',
+        );
         behavior = 'bad';
         try {
           await run();
@@ -189,7 +217,13 @@ Future<void> main() async {
           );
         }
         behavior = 'normal';
-        await run();
+        await run(stream: true);
+        verify(
+          checked == data.length &&
+              !partial.existsSync() &&
+              await sha256.bind(card.openRead()).single == digest,
+          '$kind: resumed document exactly matches source and was fully verified',
+        );
         verify(
           lastRange == 'bytes=$n-' &&
               !wrong &&

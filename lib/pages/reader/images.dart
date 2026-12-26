@@ -49,7 +49,18 @@ class _ReaderImagesState extends State<_ReaderImages> {
     final chapterId = chapters?.ids.elementAtOrNull(chapter - 1);
     String? bookId;
     List<String>? images;
-    Future<List<String>?> savedImages(String? series, String book) async {
+    Future<List<String>?> savedImages(
+      String? series,
+      String book, [
+      String? path,
+    ]) async {
+      if (path != null && path.contains('/')) {
+        final mapped = await savedImages(
+          'files:${path.substring(0, path.lastIndexOf('/'))}',
+          path,
+        );
+        if (mapped != null) return mapped;
+      }
       if (series == null || server == null) return null;
       final local = LocalManager();
       final id = offlineSeriesId(server.cacheScope, series);
@@ -68,15 +79,30 @@ class _ReaderImagesState extends State<_ReaderImages> {
       if (reader.type == ComicType.nasLibrary) {
         if (chapterId == null) throw '章节不存在';
         bookId = chapterId;
-        var total = bookPageCount(reader.widget.libraryBooks, chapterId);
-        if (total == 0) {
+        var books = reader.widget.libraryBooks;
+        var total = bookPageCount(books, chapterId);
+        images = await savedImages(
+          reader.cid,
+          chapterId,
+          books?.where((b) => b.id == chapterId).firstOrNull?.storagePath,
+        );
+        if (images == null && total == 0) {
           final detail = await NasLibrary.ensureSeries(reader.cid);
           total = bookPageCount(detail?.books, chapterId);
+          images = await savedImages(
+            reader.cid,
+            chapterId,
+            detail?.books
+                .where((b) => b.id == chapterId)
+                .firstOrNull
+                ?.storagePath,
+          );
         }
-        if (total == 0) throw '无法获取章节页数，请检查服务器连接';
-        images =
-            await savedImages(reader.cid, chapterId) ??
-            List.generate(total, (i) => NasLibrary.pageKey(chapterId, i + 1));
+        if (images == null && total == 0) throw '无法获取章节页数，请检查服务器连接';
+        images ??= List.generate(
+          total,
+          (i) => NasLibrary.pageKey(chapterId, i + 1),
+        );
       } else if (reader.type == ComicType.local ||
           LocalManager().isDownloaded(
             reader.cid,
@@ -91,30 +117,53 @@ class _ReaderImagesState extends State<_ReaderImages> {
         );
       } else {
         // Keep the online source identity even when the library serves the images.
-        try {
-          final book = await NasLibrary.bookForSourceChapter(
-            sourceKey: reader.type.sourceKey,
-            cid: reader.cid,
-            chapter: chapter,
-            chapters: chapters,
-          );
-          if (book != null && book.pages > 0 && server == Nas.current) {
-            bookId = book.id;
-            images =
-                await savedImages(
-                  NasLibrary.seriesIdForSource(
-                    reader.type.sourceKey,
-                    reader.cid,
-                  ),
-                  book.id,
-                ) ??
-                List.generate(
-                  book.pages,
-                  (i) => NasLibrary.pageKey(book.id, i + 1),
-                );
+        final manager = LocalManager();
+        final copy = manager.mappings.sourceCopies(
+          server?.cacheScope,
+          reader.type.sourceKey,
+          reader.cid,
+          chapters?.ids.toList() ?? [''],
+        )[chapterId ?? ''];
+        if (copy != null) {
+          try {
+            final localPages = await manager.getImages(
+              copy.series,
+              ComicType.local,
+              copy.chapter,
+            );
+            if (localPages.isNotEmpty) images = localPages;
+          } catch (_) {
+            // The user may have removed the card since the last scan.
           }
-        } catch (_) {
-          // Library unavailable. Try the source below.
+        }
+        if (!mounted || chapter != reader.chapter) return;
+        if (images == null) {
+          try {
+            final book = await NasLibrary.bookForSourceChapter(
+              sourceKey: reader.type.sourceKey,
+              cid: reader.cid,
+              chapter: chapter,
+              chapters: chapters,
+            );
+            if (book != null && book.pages > 0 && server == Nas.current) {
+              bookId = book.id;
+              images =
+                  await savedImages(
+                    NasLibrary.seriesIdForSource(
+                      reader.type.sourceKey,
+                      reader.cid,
+                    ),
+                    book.id,
+                    book.storagePath,
+                  ) ??
+                  List.generate(
+                    book.pages,
+                    (i) => NasLibrary.pageKey(book.id, i + 1),
+                  );
+            }
+          } catch (_) {
+            // Library unavailable. Try the source below.
+          }
         }
         if (!mounted || chapter != reader.chapter) return;
         if (images == null) {

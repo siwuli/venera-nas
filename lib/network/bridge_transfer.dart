@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'source_failure.dart';
 import 'library_connection.dart';
 
 /// Decide before the source issues any potentially billable chapter tickets.
@@ -168,4 +170,49 @@ Future<void> relayPages(
     await Future.any(pending);
   }
   if (failure != null) throw failure!;
+}
+
+String _uploadFailure(Object e) {
+  final text = e.toString();
+  if (e is TimeoutException || text.contains('超时')) return '请求超时，请重试';
+  if (text.contains('临时任务已过期')) return '临时任务已过期，请重试';
+  if (text.contains('TLS 证书')) return '请检查服务器证书';
+  final code = RegExp(r'^(?:服务请求失败|认证失败或权限不足)（(\d{3})）').firstMatch(text)?[1];
+  return switch (code) {
+    '401' || '403' => '认证失败或权限不足（$code）',
+    '413' => '图片过大（413），请检查上传限制',
+    '429' => '服务器限流（429），请稍后重试',
+    '502' || '504' => '网关异常（$code），请重试',
+    null => text.contains('无法连接') ? '无法连接，请检查网络和服务器地址' : '未确认保存，请重试',
+    _ => '服务请求失败（$code），请重试',
+  };
+}
+
+/// Reuse the current page only until the server acknowledges it. Each worker
+/// holds at most one image and never obtains a new chapter ticket on retry.
+Future<T> relayPage<T extends Object>({
+  required int page,
+  required Future<T> Function() fetch,
+  required Future<void> Function(T) upload,
+  required void Function() check,
+  Duration backoff = const Duration(seconds: 1),
+}) async {
+  T? data;
+  for (var attempt = 0; ; attempt++) {
+    check();
+    try {
+      data ??= await fetch();
+      check();
+      await upload(data);
+      check();
+      return data;
+    } catch (e) {
+      check();
+      if (attempt >= 2) {
+        if (data == null) throw '第 $page 页 · 图源取图失败 · ${sourceFailure(e)}';
+        throw '第 $page 页 · 上传服务器失败 · ${_uploadFailure(e)}';
+      }
+      await Future.delayed(backoff * (attempt + 1));
+    }
+  }
 }

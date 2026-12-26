@@ -9,6 +9,7 @@ import 'package:venera/network/library_connection.dart';
 import 'package:venera/network/library_offline.dart';
 import 'comic_details_page/chapter_selection.dart';
 import 'downloading_page.dart';
+import 'storage_mappings.dart';
 
 /// Plain storage works without a Komga server or a completed library scan.
 class StorageLibrary extends StatefulWidget {
@@ -26,6 +27,12 @@ class _StorageLibraryState extends State<StorageLibrary> {
   String? error;
   bool busy = false;
   bool filtering = false;
+  late final scan = StorageScan(widget.server);
+  @override
+  void dispose() {
+    scan.dispose();
+    super.dispose();
+  }
 
   String get series => 'files:$folder';
   String get id => offlineSeriesId(widget.server.cacheScope, series);
@@ -44,6 +51,14 @@ class _StorageLibraryState extends State<StorageLibrary> {
   String pathOf(String name) => [if (folder.isNotEmpty) folder, name].join('/');
   void showQueue() =>
       context.to(() => const DownloadingPage(fromLibrary: true));
+  Future<void> manage() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => StorageMappings(widget.server, roots, folder, scan),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
 
   @override
   void initState() {
@@ -51,7 +66,7 @@ class _StorageLibraryState extends State<StorageLibrary> {
     _list('');
   }
 
-  Future<void> _list(String path) async {
+  Future<void> _list(String path, {bool refresh = false}) async {
     if (busy) return;
     setState(() {
       busy = true;
@@ -70,6 +85,9 @@ class _StorageLibraryState extends State<StorageLibrary> {
       final rows = server.bridge && path.isEmpty
           ? [for (final root in roots.keys) (name: root, directory: true)]
           : await server.storageList(path);
+      if (!mounted) return;
+      scan.roots = roots;
+      if (path.isEmpty || refresh) scan.discover(refresh: refresh);
       final digits = RegExp(r'\d+');
       String sortKey(String name) =>
           name.replaceAllMapped(digits, (m) => m[0]!.padLeft(14, '0'));
@@ -128,7 +146,14 @@ class _StorageLibraryState extends State<StorageLibrary> {
             titles: names,
             downloaded: locked,
             labels: {for (final i in locked) i: '手机已下载'},
-            destination: '手机本地 / $display',
+            destination:
+                scan.plan
+                        .where((m) => m.includes(folder))
+                        .firstOrNull
+                        ?.automatic ==
+                    false
+                ? '自定义目录 / $display'
+                : '手机本地 / $display',
             onConfirm: (selected) => Navigator.of(c).pop(selected),
           ),
         ),
@@ -195,6 +220,17 @@ class _StorageLibraryState extends State<StorageLibrary> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (folder.isEmpty)
+                TextButton(
+                  onPressed: busy || error != null ? null : manage,
+                  child: const Text('目录映射'),
+                )
+              else
+                IconButton(
+                  tooltip: '目录映射',
+                  onPressed: busy || error != null ? null : manage,
+                  icon: const Icon(Icons.folder_copy_outlined),
+                ),
               if (files.isNotEmpty)
                 TextButton(
                   onPressed: () => _select(files, saved),
@@ -212,7 +248,7 @@ class _StorageLibraryState extends State<StorageLibrary> {
               ),
               IconButton(
                 tooltip: '刷新',
-                onPressed: busy ? null : () => _list(folder),
+                onPressed: busy ? null : () => _list(folder, refresh: true),
                 icon: const Icon(Icons.refresh),
               ),
             ],
@@ -228,6 +264,33 @@ class _StorageLibraryState extends State<StorageLibrary> {
               ),
             ),
           if (busy) const LinearProgressIndicator(),
+          ListenableBuilder(
+            listenable: scan,
+            builder: (context, _) => scan.busy
+                ? InkWell(
+                    onTap: manage,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.folder_open_outlined, size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              scan.status,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
           if (LocalManager().downloadingTasks.isNotEmpty)
             ListTile(
               leading: const Icon(Icons.downloading),
@@ -262,7 +325,13 @@ class _StorageLibraryState extends State<StorageLibrary> {
                         ),
                         subtitle: e.directory
                             ? null
-                            : Text(ready ? '手机已下载 · 点击阅读' : '下载原始 CBZ 到手机'),
+                            : Text(
+                                ready
+                                    ? (comic?.isMapped == true
+                                          ? '本地已关联 · 点击阅读'
+                                          : '手机已下载 · 点击阅读')
+                                    : '下载原始 CBZ 到手机',
+                              ),
                         trailing: Icon(
                           e.directory
                               ? Icons.chevron_right

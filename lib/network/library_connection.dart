@@ -18,6 +18,7 @@ class LibraryConnection {
   bool chapterStatus = false;
   bool transferStatus = false;
   bool originalFile = false;
+  bool storageIndex = false;
   bool serverDirect = true;
   int? maxDownloadThreads;
   Map<String, int> threadOptions(int requested) {
@@ -187,6 +188,8 @@ class LibraryConnection {
       return raw.isEmpty ? {} : jsonDecode(raw);
     } on String {
       rethrow;
+    } on TimeoutException {
+      throw '服务器请求超时，请重试';
     } on HandshakeException {
       throw 'TLS 证书校验失败，请检查证书和指纹';
     } on FormatException {
@@ -215,6 +218,7 @@ class LibraryConnection {
       chapterStatus = reply['chapterStatus'] == 1;
       transferStatus = reply['transferStatus'] == 1;
       originalFile = reply['originalFile'] == 1;
+      storageIndex = reply['storageIndex'] == 1;
       serverDirect = reply['direct'] != false;
       final limit = reply['maxDownloadThreads'];
       maxDownloadThreads = limit is int && limit >= 1 && limit <= 16
@@ -555,6 +559,7 @@ class LibraryConnection {
 
   Future<List<({String name, bool directory})>> _davList(
     String dir, {
+    Map<String, int>? sizes,
     bool allowMissing = false,
     bool records = false,
   }) async {
@@ -564,7 +569,7 @@ class LibraryConnection {
       webdav: true,
       headers: {'Depth': '1', 'Content-Type': 'application/xml; charset=utf-8'},
       bytes: utf8.encode(
-        '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>',
+        '<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>',
       ),
     );
     final bytes = await readLibraryBytes(res, 4 * 1024 * 1024);
@@ -603,6 +608,14 @@ class LibraryConnection {
             (e) => e.name.local == 'collection',
           );
       entries.add((name: name, directory: directory));
+      if (!directory && sizes != null) {
+        final length = entry.descendants
+            .whereType<XmlElement>()
+            .where((e) => e.name.local == 'getcontentlength')
+            .firstOrNull;
+        final size = int.tryParse(length?.innerText.trim() ?? '');
+        if (size != null) sizes[name] = size;
+      }
     }
     if (!listed) throw '无法确认已有文件';
     return entries.toList()..sort(
@@ -644,14 +657,82 @@ class LibraryConnection {
     ];
   }
 
+  Future<List<Map>> storageMetadata(String folder) async {
+    if (davOnly) {
+      final sizes = <String, int>{};
+      final entries = await _davList(
+        folder.isEmpty ? '' : _davDirectory(folder),
+        sizes: sizes,
+        records: true,
+        allowMissing: folder.isNotEmpty,
+      );
+      final owners = <String, Set<String>>{};
+      for (final e in entries) {
+        final m = davChapterRecord.firstMatch(e.name);
+        if (!e.directory && m != null) (owners[m[2]!] ??= {}).add(m[1]!);
+      }
+      Map row(String name) {
+        final key = sha256
+            .convert(utf8.encode(name.toLowerCase()))
+            .toString()
+            .substring(0, 16);
+        final tags = owners[key];
+        return {
+          'name': name,
+          'sizeBytes': sizes[name],
+          if (tags != null && tags.length == 1) 'tag': tags.single,
+        };
+      }
+
+      return [
+        for (final e in entries)
+          if (!e.directory && !e.name.startsWith('.')) row(e.name),
+      ];
+    }
+    if (!bridge) throw '需要可浏览目录的连接';
+    final rows =
+        await json('POST', '/library/storage/list', {
+              'path': folder,
+              'index': true,
+            })
+            as List;
+    return rows.whereType<Map>().toList();
+  }
+
+  Future<String?> storageHash(String path, int size) async {
+    if (!bridge || !storageIndex) return null;
+    final res =
+        await json('POST', '/library/storage/hash', {'path': path}) as Map;
+    return res['sizeBytes'] == size ? res['sha256'] as String? : null;
+  }
+
   Future<({LibrarySeries series, List<LibraryBook> books})> storageDetail(
     String folder,
-    Map<String, String> roots,
-  ) async {
+    Map<String, String> roots, {
+    Map<String, String>? tags,
+  }) async {
     final parts = folder.isEmpty ? <String>[] : folder.split('/');
     final label = bridge ? roots[parts.removeAt(0)] : name;
     if (label == null) throw '存储目录已变化，请重新选择';
-    final files = await storageList(folder);
+    final rows = tags != null && (storageIndex || davOnly)
+        ? await storageMetadata(folder)
+        : null;
+    final files = rows == null
+        ? await storageList(folder)
+        : [
+            for (final row in rows)
+              (
+                name: row['name'] as String,
+                directory: row['directory'] == true,
+              ),
+          ];
+    if (rows != null) {
+      for (final row in rows) {
+        if (row['tag'] is String) {
+          tags![row['name'] as String] = row['tag'] as String;
+        }
+      }
+    }
     final books = <LibraryBook>[];
     for (final entry in files) {
       if (entry.directory || !entry.name.toLowerCase().endsWith('.cbz')) {

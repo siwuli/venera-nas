@@ -1,4 +1,5 @@
 import 'package:venera/network/nas.dart';
+import 'package:venera/network/storage_mapping.dart';
 import 'chapter_selection.dart';
 import 'package:venera/network/chapter_preflight.dart';
 import 'package:venera/network/download_inventory.dart';
@@ -163,7 +164,18 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     final id = widget.id;
     final previous =
         _librarySeriesId ?? NasLibrary.seriesIdForSource(source, id);
-    final remembered = Nas.knownPaths(source, id).firstOrNull;
+    var remembered = Nas.knownPaths(source, id).firstOrNull;
+    if (remembered == null && server != null) {
+      final folder = sourceCopies.values.firstOrNull?.folder;
+      if (folder != null && folder.isNotEmpty) {
+        final parts = folder.split('/');
+        final root = server.bridge ? parts.removeAt(0) : 'webdav';
+        if (parts.isNotEmpty) {
+          final series = parts.removeLast();
+          remembered = NasPath(root, parts.join('/'), series);
+        }
+      }
+    }
     final episodes = comic.chapters?.ids.toList() ?? [''];
     bool current() => mounted && serial == _lookup && server == Nas.current;
     if (server == null ||
@@ -178,7 +190,9 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     try {
       final roots = await server.libraries();
       if (!current()) return false;
-      if (remembered != null && !roots.containsKey(remembered.root)) {
+      if (remembered != null &&
+          server.bridge &&
+          !roots.containsKey(remembered.root)) {
         throw '目标库不可用';
       }
 
@@ -264,25 +278,28 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     }
   }
 
-  Set<int> get _downloadedChapterIndexes {
-    if (Nas.local) {
-      final saved = LocalManager().find(comic.id, comic.comicType);
-      final have = saved?.downloadedChapters.toSet() ?? <String>{};
-      final ids = comic.chapters?.ids.toList() ?? [''];
-      final result = <int>{
-        for (final (i, ep) in ids.indexed)
-          if (saved != null && (comic.chapters == null || have.contains(ep))) i,
-      };
-      final offline = offlineSaved;
-      if (offline.isNotEmpty) {
-        for (final e in mappedBooks.entries) {
-          if (offline.contains(offlineChapterId(e.value.id))) result.add(e.key);
-        }
+  Set<int> get _phoneChapters {
+    final linked = sourceCopies;
+    final saved = LocalManager().find(comic.id, comic.comicType);
+    final have = saved?.downloadedChapters.toSet() ?? <String>{};
+    final ids = comic.chapters?.ids.toList() ?? [''];
+    final result = <int>{
+      for (final (i, ep) in ids.indexed)
+        if (linked.containsKey(ep) ||
+            (saved != null && (comic.chapters == null || have.contains(ep))))
+          i,
+    };
+    final offline = offlineSaved;
+    if (offline.isNotEmpty) {
+      for (final e in mappedBooks.entries) {
+        if (offline.contains(offlineChapterId(e.value.id))) result.add(e.key);
       }
-      return result;
     }
-    return _serverChapters;
+    return result;
   }
+
+  Set<int> get _downloadedChapterIndexes =>
+      Nas.local ? _phoneChapters : _serverChapters;
 
   int get _missingChapterCount {
     final count = comic.chapters?.length ?? 1;
@@ -294,6 +311,7 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
     final total = comic.chapters?.length ?? 1;
     final busy = LocalManager().isDownloading(comic.id, comic.comicType);
     final unknown = !Nas.local && _lookupFailed;
+    final onPhone = Nas.local ? 0 : _phoneChapters.length;
     final color = complete
         ? colors.primary
         : partial
@@ -310,10 +328,14 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
               ? '已下载到手机'
               : '已入库'
         : partial
-        ? '部分已下载'
+        ? Nas.local
+              ? '手机部分已下载'
+              : '服务器部分已入库'
         : Nas.current?.davOnly == true && !Nas.local && _originalPath == null
         ? 'WebDAV · 下载前核对章节'
-        : '未下载';
+        : Nas.local
+        ? '未下载'
+        : '服务器未入库';
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -334,9 +356,19 @@ class _ComicPageState extends LoadingState<ComicPage, ComicDetails>
           ),
           const SizedBox(width: 8),
           Expanded(
-            child: Text(
-              text,
-              style: TextStyle(color: color, fontWeight: FontWeight.w600),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  text,
+                  style: TextStyle(color: color, fontWeight: FontWeight.w600),
+                ),
+                if (onPhone > 0)
+                  Text(
+                    '手机已下载 $onPhone / $total 章',
+                    style: Theme.of(context).textTheme.labelMedium,
+                  ),
+              ],
             ),
           ),
           if (!busy && !_checkingLibrary && (complete || partial))

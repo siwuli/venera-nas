@@ -31,7 +31,8 @@ class ChapterPreflight {
   final _age = Stopwatch();
   final _destinations = <String, String>{};
 
-  String tag(String ep) => sha256
+  String tag(String ep) => davTag(source, id, ep);
+  static String davTag(String source, String id, String ep) => sha256
       .convert(utf8.encode(jsonEncode([source, id, ep])))
       .toString()
       .substring(0, 16);
@@ -119,7 +120,14 @@ class ChapterPreflight {
 
   // NAS 4/5 uses Python json.dumps(..., ensure_ascii=False), including
   // a space after commas. Titles and chapter numbers are not part of the key.
-  String bridgeKey(String ep) {
+  String bridgeKey(String ep) => storageKey(root, path, source, id, ep);
+  static String storageKey(
+    String root,
+    String path,
+    String source,
+    String id,
+    String ep,
+  ) {
     final parts = [root, path, source, id, ep].map(jsonEncode).join(', ');
     return sha256.convert(utf8.encode('[$parts]')).toString();
   }
