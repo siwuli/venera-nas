@@ -299,6 +299,20 @@ class _RemoteLibraryState extends State<_RemoteLibrary> {
     _debounce = Timer(const Duration(milliseconds: 400), _reload);
   }
 
+  bool _updatingIndex = false;
+  Future<void> _refreshIndex() async {
+    if (_updatingIndex) return;
+    setState(() => _updatingIndex = true);
+    try {
+      final n = await NasLibrary.refreshJmIndex(_roots.keys);
+      if (mounted) context.showMessage(message: '已更新 $n 个 JM 编号');
+    } catch (e) {
+      if (mounted) context.showMessage(message: e is String ? e : '更新失败，保留原索引');
+    } finally {
+      if (mounted) setState(() => _updatingIndex = false);
+    }
+  }
+
   Future<void> _openSettings() async {
     await Nas.configure();
   }
@@ -354,6 +368,15 @@ class _RemoteLibraryState extends State<_RemoteLibrary> {
                 icon: const Icon(Icons.refresh),
                 onPressed: _loading ? null : _reload,
               ),
+              if (Nas.current?.bridge == true && Nas.current?.indexed == true)
+                PopupMenuButton<int>(
+                  tooltip: '更多',
+                  enabled: !_updatingIndex,
+                  onSelected: (_) => _refreshIndex(),
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 0, child: Text('更新全部书库的 JM 编号索引')),
+                  ],
+                ),
             ],
           ),
         ),
@@ -427,7 +450,16 @@ class _RemoteLibraryState extends State<_RemoteLibrary> {
                         title: series.name,
                       ),
                     );
-                    if (mounted) _reload();
+                    if (!mounted ||
+                        i >= _items.length ||
+                        _items[i].id != series.id) {
+                      return;
+                    }
+                    final updated = NasLibrary.cachedSeries(series.id);
+                    if (updated != null &&
+                        updated.books.length == series.booksCount) {
+                      setState(() => _items[i] = updated.series);
+                    }
                   },
                 );
               }, childCount: _items.length),

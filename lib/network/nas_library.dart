@@ -11,7 +11,6 @@ class NasLibrary {
   static const String sourceKey = 'nas_library';
   static const String _indexKey = 'nasLibraryIndex';
   static const String _namesKey = 'nasLibraryNames';
-  static const String _indexAtKey = 'nasLibraryIndexAt';
 
   static final _pagePattern = RegExp(r'^nas://book/([^/]+)/page/(\d+)$');
   static final _coverPattern = RegExp(r'^nas://series/(.+)$');
@@ -286,61 +285,37 @@ class NasLibrary {
     return null;
   }
 
-  /// Scan the configured libraries occasionally and remember all JM series
-  /// names. This lets history entries know a local library copy exists even
-  /// when the original JM server is currently unreachable.
-  static Future<void> maybeRefreshIndex({bool force = false}) async {
-    if (_indexing) return;
-    if (!force) {
-      final at = appdata.implicitData[_indexAtKey];
-      if (at is int &&
-          DateTime.now().millisecondsSinceEpoch - at <
-              const Duration(minutes: 10).inMilliseconds) {
-        return;
-      }
-    }
+  /// Only the explicit index action may request every root. Ordinary
+  /// browsing indexes the series already returned by the visible page.
+  static Future<int> refreshJmIndex(Iterable<String> roots) async {
+    if (_indexing) throw '正在更新编号索引';
     final server = Nas.current;
-    // Direct Komga users should not paginate every library in the background
-    // just to populate a source-specific lookup. Resolve titles on demand.
-    if (server == null || !server.bridge) return;
+    if (server == null || !server.bridge || !server.indexed) {
+      throw '当前连接不支持编号索引';
+    }
     _indexing = true;
     try {
-      final roots = await server.libraries();
       final matched = <String, String>{};
-      final names = <String, String>{};
-      void remember(String id, String series) {
-        final key = 'jm:$id';
-        final previous = matched[key];
-        matched[key] = previous == null || previous == series ? series : '';
-      }
-
-      for (final root in roots.keys) {
-        if (server.indexed) {
-          final items = await server.jmIndex(root);
-          for (final pair in items.entries) {
-            remember(pair.key, pair.value);
-          }
-        } else {
-          await for (final item in server.allSeries(root)) {
-            if (server != Nas.current) return;
-            names[item.id] = item.name;
-            final origin = originOfName(item.name);
-            if (origin != null) remember(origin.id, item.id);
-          }
+      for (final root in roots) {
+        if (server != Nas.current) throw '连接已切换';
+        final items = await server.jmIndex(root);
+        for (final pair in items.entries) {
+          final key = 'jm:${pair.key}';
+          final previous = matched[key];
+          matched[key] = previous == null || previous == pair.value
+              ? pair.value
+              : '';
         }
       }
-      if (server != Nas.current) return;
+      if (server != Nas.current) throw '连接已切换';
       final index = Map<String, dynamic>.from(
         appdata.implicitData[_indexKey] ?? {},
       );
-      index.removeWhere((k, _) => k.startsWith('jm:'));
+      index.removeWhere((key, _) => key.startsWith('jm:'));
       appdata.implicitData[_indexKey] = index..addAll(matched);
-      if (!server.indexed) appdata.implicitData[_namesKey] = names;
-      appdata.implicitData[_indexAtKey] = DateTime.now().millisecondsSinceEpoch;
       appdata.writeImplicitData();
       migrateHistories();
-    } catch (_) {
-      // Keep the existing index when the library server is unavailable.
+      return matched.values.where((v) => v.isNotEmpty).length;
     } finally {
       _indexing = false;
     }
@@ -451,8 +426,7 @@ class NasLibrary {
     _migrating = true;
     try {
       final manager = HistoryManager();
-      for (final entry in manager.getAll()) {
-        if (entry.type != ComicType.nasLibrary) continue;
+      for (final entry in manager.libraryEntries()) {
         final cached = cachedSeries(entry.id);
         final name = cached?.series.name ?? seriesNameForId(entry.id);
         if (name == null) continue;

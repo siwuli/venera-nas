@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
@@ -24,7 +22,6 @@ class _HistoryPageState extends State<HistoryPage> {
     HistoryManager().addListener(onUpdate);
     super.initState();
     NasLibrary.migrateHistories();
-    unawaited(NasLibrary.maybeRefreshIndex());
   }
 
   @override

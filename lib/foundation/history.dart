@@ -372,6 +372,13 @@ class HistoryManager with ChangeNotifier {
     return History.fromRow(res.first);
   }
 
+  List<History> libraryEntries() => _db
+      .select('SELECT * FROM history WHERE type = ? ORDER BY time DESC', [
+        ComicType.nasLibrary.value,
+      ])
+      .map((row) => History.fromRow(row))
+      .toList();
+
   List<History> getAll() {
     var res = _db.select("""
       select * from history

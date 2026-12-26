@@ -1,5 +1,62 @@
 part of 'components.dart';
 
+// A mapped folder may contain just CBZs. Never enumerate a whole directory
+// or unpack an archive to draw a single thumbnail.
+Widget? _libraryCover(Comic comic) {
+  LocalComic? local;
+  if (comic is LocalComic) {
+    local = comic;
+  } else if (comic is History &&
+      comic.type == ComicType.local &&
+      comic.id.startsWith('offline-')) {
+    local = LocalManager().find(comic.id, ComicType.local);
+  }
+  if (local == null || !local.isLibraryCopy) return null;
+  final title = local.title;
+  return Image.file(
+    local.coverFile,
+    cacheWidth: 360,
+    fit: BoxFit.cover,
+    width: double.infinity,
+    height: double.infinity,
+    errorBuilder: (context, error, stack) {
+      final colors = Theme.of(context).colorScheme;
+      final (background, ink) = switch (title.hashCode % 3) {
+        0 => (colors.primaryContainer, colors.onPrimaryContainer),
+        1 => (colors.tertiaryContainer, colors.onTertiaryContainer),
+        _ => (colors.secondaryContainer, colors.onSecondaryContainer),
+      };
+      return ColoredBox(
+        color: background,
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Flexible(
+                child: Icon(Icons.menu_book_outlined, size: 26, color: ink),
+              ),
+              const SizedBox(height: 6),
+              Flexible(
+                flex: 2,
+                child: Text(
+                  title,
+                  textAlign: TextAlign.center,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(
+                    context,
+                  ).textTheme.labelMedium?.copyWith(color: ink),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+}
+
 ImageProvider? _findImageProvider(Comic comic) {
   ImageProvider image;
   if (comic is LocalComic) {
@@ -196,6 +253,8 @@ class ComicTile extends StatelessWidget {
   }
 
   Widget buildImage(BuildContext context) {
+    final local = _libraryCover(comic);
+    if (local != null) return local;
     var image = _findImageProvider(comic);
     if (image == null) {
       return const SizedBox();
@@ -1623,17 +1682,20 @@ class SimpleComicTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    var image = _findImageProvider(comic);
+    final local = _libraryCover(comic);
+    var image = local == null ? _findImageProvider(comic) : null;
 
-    Widget child = image == null
-        ? const SizedBox()
-        : AnimatedImage(
-            image: image,
-            width: double.infinity,
-            height: double.infinity,
-            fit: BoxFit.cover,
-            filterQuality: FilterQuality.medium,
-          );
+    Widget child =
+        local ??
+        (image == null
+            ? const SizedBox()
+            : AnimatedImage(
+                image: image,
+                width: double.infinity,
+                height: double.infinity,
+                fit: BoxFit.cover,
+                filterQuality: FilterQuality.medium,
+              ));
 
     child = Container(
       width: 98,

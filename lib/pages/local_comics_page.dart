@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:venera/components/components.dart';
 import 'package:venera/foundation/app.dart';
@@ -37,7 +38,15 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
 
   Map<LocalComic, bool> selectedComics = {};
 
+  Timer? _pending;
+  void scheduleUpdate() {
+    _pending ??= Timer(const Duration(milliseconds: 250), update);
+  }
+
   void update() {
+    _pending?.cancel();
+    _pending = null;
+    if (!mounted) return;
     if (keyword.isEmpty) {
       setState(() {
         comics = LocalManager().getComics(sortType);
@@ -54,13 +63,14 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
     var sort = appdata.implicitData["local_sort"] ?? "name";
     sortType = LocalSortType.fromString(sort);
     comics = LocalManager().getComics(sortType);
-    LocalManager().addListener(update);
+    LocalManager().addListener(scheduleUpdate);
     super.initState();
   }
 
   @override
   void dispose() {
-    LocalManager().removeListener(update);
+    _pending?.cancel();
+    LocalManager().removeListener(scheduleUpdate);
     super.dispose();
   }
 
@@ -261,7 +271,7 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
                     ),
               title: multiSelectMode
                   ? Text(selectedComics.length.toString())
-                  : Text("Local".tl),
+                  : Text('${"Local".tl} (${comics.length})'),
               actions: multiSelectMode ? selectActions : normalActions,
             )
           else if (searchMode)
@@ -298,7 +308,11 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
                       ),
                       onChanged: (v) {
                         keyword = v;
-                        update();
+                        _pending?.cancel();
+                        _pending = Timer(
+                          const Duration(milliseconds: 160),
+                          update,
+                        );
                       },
                     ),
               actions: multiSelectMode ? selectActions : null,
@@ -320,6 +334,9 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
             ),
           SliverGridComics(
             comics: comics,
+            badgeBuilder: (comic) => comic is LocalComic && comic.isLibraryCopy
+                ? '${comic.downloadedChapters.length} 章'
+                : null,
             selections: selectedComics,
             onLongPressed: (c, heroID) {
               setState(() {
@@ -344,8 +361,8 @@ class _LocalComicsPageState extends State<LocalComicsPage> {
                 var comic = LocalManager().find(
                   c.id,
                   ComicType.fromKey(c.sourceKey),
-                )!;
-                comic.read();
+                );
+                if (comic != null) comic.read();
               }
             },
             menuBuilder: (c) {

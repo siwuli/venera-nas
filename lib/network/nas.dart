@@ -10,6 +10,7 @@ import 'package:venera/foundation/comic_source/comic_source.dart';
 import 'package:venera/foundation/local.dart';
 import 'library_connection.dart';
 import 'nas_paths.dart';
+import 'storage_browser.dart';
 part 'nas_config.dart';
 
 class Nas {
@@ -183,6 +184,7 @@ class Nas {
     String source,
     String id,
   ) async {
+    if (current case final server?) StorageBrowser(server).invalidate();
     rememberPath(path, source, id);
     final paths = Map<String, dynamic>.from(
       appdata.implicitData['nasDestinations'] ?? {},

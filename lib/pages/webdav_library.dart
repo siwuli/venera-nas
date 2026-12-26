@@ -10,6 +10,7 @@ import 'package:venera/network/library_offline.dart';
 import 'comic_details_page/chapter_selection.dart';
 import 'downloading_page.dart';
 import 'storage_mappings.dart';
+import 'package:venera/network/storage_browser.dart';
 
 /// Plain storage works without a Komga server or a completed library scan.
 class StorageLibrary extends StatefulWidget {
@@ -20,17 +21,21 @@ class StorageLibrary extends StatefulWidget {
 }
 
 class _StorageLibraryState extends State<StorageLibrary> {
-  String folder = '';
-  String query = '';
-  Map<String, String> roots = {};
-  List<({String name, bool directory})> entries = [];
+  late final browser = StorageBrowser(widget.server);
+  late final scan = StorageScan(widget.server);
+  late String folder;
+  final search = TextEditingController();
+  Map<String, String> get roots => browser.roots;
+  List<StorageEntry> entries = const [];
   String? error;
   bool busy = false;
   bool filtering = false;
-  late final scan = StorageScan(widget.server);
+  bool missingOnly = false;
+  int request = 0;
+
   @override
   void dispose() {
-    scan.dispose();
+    search.dispose();
     super.dispose();
   }
 
@@ -63,56 +68,69 @@ class _StorageLibraryState extends State<StorageLibrary> {
   @override
   void initState() {
     super.initState();
-    _list('');
+    browser.cached('');
+    folder = browser.folder;
+    _list(folder, initial: true);
   }
 
-  Future<void> _list(String path, {bool refresh = false}) async {
-    if (busy) return;
+  void _back() {
+    if (filtering) {
+      setState(() {
+        filtering = false;
+        browser.filters.remove(folder);
+        search.clear();
+      });
+    } else if (folder.isNotEmpty) {
+      final parts = folder.split('/')..removeLast();
+      _list(parts.join('/'));
+    }
+  }
+
+  Future<void> _list(
+    String path, {
+    bool refresh = false,
+    bool initial = false,
+  }) async {
+    final serial = ++request;
+    final old = browser.cached(path);
+    final load = refresh || !browser.fresh(path);
     setState(() {
-      busy = true;
+      if (path != folder || initial) {
+        search.text = browser.filters[path] ?? '';
+        filtering = search.text.isNotEmpty;
+        missingOnly = false;
+      }
+      browser.folder = folder = path;
+      entries = old?.entries ?? const [];
       error = null;
-      folder = path;
-      query = '';
-      filtering = false;
-      entries = [];
+      busy = load;
     });
     try {
-      final server = widget.server;
-      if (path.isEmpty) roots = await server.libraries();
-      if (server.bridge && !server.originalFile) {
-        throw '当前接收服务不支持目录直传，请升级或点击右上角书本进入 Komga';
-      }
-      final rows = server.bridge && path.isEmpty
-          ? [for (final root in roots.keys) (name: root, directory: true)]
-          : await server.storageList(path);
-      if (!mounted) return;
+      final listing = await browser.list(path, refresh: refresh);
+      if (!mounted || serial != request) return;
+      entries = listing.entries;
       scan.roots = roots;
-      if (path.isEmpty || refresh) scan.discover(refresh: refresh);
-      final digits = RegExp(r'\d+');
-      String sortKey(String name) =>
-          name.replaceAllMapped(digits, (m) => m[0]!.padLeft(14, '0'));
-      entries =
-          rows
-              .where(
-                (e) => e.directory || e.name.toLowerCase().endsWith('.cbz'),
-              )
-              .toList()
-            ..sort(
-              (a, b) => a.directory == b.directory
-                  ? sortKey(a.name).compareTo(sortKey(b.name))
-                  : a.directory
-                  ? -1
-                  : 1,
-            );
+      if ((initial || path.isEmpty && !refresh) && roots.isNotEmpty) {
+        scan.discover();
+      }
     } catch (e) {
+      if (!mounted || serial != request) return;
       error = e is String ? e : '无法读取目录，请检查连接和读取权限';
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (mounted && serial == request) setState(() => busy = false);
     }
   }
 
   void _enqueue(List<String> paths) {
     final manager = LocalManager();
+    final saved =
+        manager.find(id, ComicType.local)?.downloadedChapters.toSet() ??
+        <String>{};
+    paths = paths.where((p) => !saved.contains(offlineChapterId(p))).toList();
+    if (paths.isEmpty) {
+      context.showMessage(message: '已全部保存在本机');
+      return;
+    }
     if (manager.downloadingTasks.any(
       (task) => task is LibraryDownloadTask && task.id == id,
     )) {
@@ -130,10 +148,11 @@ class _StorageLibraryState extends State<StorageLibrary> {
         storageFolder: folder,
       ),
     );
-    showQueue();
+    context.showMessage(message: '已加入下载队列 · ${paths.length} 章');
   }
 
   Future<void> _select(List<String> names, Set<String> saved) async {
+    final selectedFolder = folder;
     final locked = <int>{
       for (final (i, name) in names.indexed)
         if (saved.contains(offlineChapterId(pathOf(name)))) i,
@@ -159,7 +178,12 @@ class _StorageLibraryState extends State<StorageLibrary> {
         ),
       ),
     );
-    if (!mounted || indices == null || indices.isEmpty) return;
+    if (!mounted ||
+        folder != selectedFolder ||
+        indices == null ||
+        indices.isEmpty) {
+      return;
+    }
     _enqueue([for (final i in indices) pathOf(names[i])]);
   }
 
@@ -184,169 +208,378 @@ class _StorageLibraryState extends State<StorageLibrary> {
     _enqueue([path]);
   }
 
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: LocalManager(),
+  Widget _queue(DownloadTask first, int total) => ListenableBuilder(
+    listenable: first,
     builder: (context, _) {
-      final comic = LocalManager().find(id, ComicType.local);
-      final saved = comic?.downloadedChapters.toSet() ?? <String>{};
-      final items = entries
-          .where((e) => e.name.toLowerCase().contains(query))
-          .toList();
-      final files = [
-        for (final e in items)
-          if (!e.directory) e.name,
-      ];
-      return Column(
-        children: [
-          Row(
+      final progress = first.progress.clamp(0.0, 1.0);
+      final paused = first.isPaused || first.isError;
+      return InkWell(
+        onTap: showQueue,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 10, 4),
+          child: Row(
             children: [
-              IconButton(
-                tooltip: '上一级',
-                onPressed: busy || folder.isEmpty
-                    ? null
-                    : () {
-                        final parts = folder.split('/')..removeLast();
-                        _list(parts.join('/'));
-                      },
-                icon: const Icon(Icons.arrow_upward),
+              Icon(
+                first.isError
+                    ? Icons.error_outline
+                    : first.isPaused
+                    ? Icons.pause_circle_outline
+                    : Icons.downloading,
+                color: first.isError
+                    ? Theme.of(context).colorScheme.error
+                    : null,
+                size: 20,
               ),
+              const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  folder.isEmpty
-                      ? (widget.server.bridge ? '服务器目录' : 'WebDAV 根目录')
-                      : display,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '下载队列 ($total) · ${first.title}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelMedium,
+                    ),
+                    if (paused)
+                      Text(
+                        first.message,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      )
+                    else
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: LinearProgressIndicator(value: progress),
+                      ),
+                  ],
                 ),
               ),
-              if (folder.isEmpty)
-                TextButton(
-                  onPressed: busy || error != null ? null : manage,
-                  child: const Text('目录映射'),
-                )
-              else
-                IconButton(
-                  tooltip: '目录映射',
-                  onPressed: busy || error != null ? null : manage,
-                  icon: const Icon(Icons.folder_copy_outlined),
-                ),
-              if (files.isNotEmpty)
-                TextButton(
-                  onPressed: () => _select(files, saved),
-                  child: const Text('多选下载'),
-                ),
-              IconButton(
-                tooltip: '筛选当前目录',
-                onPressed: busy
-                    ? null
-                    : () => setState(() {
-                        filtering = !filtering;
-                        query = '';
-                      }),
-                icon: Icon(filtering ? Icons.close : Icons.search),
+              const SizedBox(width: 8),
+              Text(
+                first.isError
+                    ? '查看错误'
+                    : first.isPaused
+                    ? '已暂停'
+                    : '${(progress * 100).floor()}%',
               ),
-              IconButton(
-                tooltip: '刷新',
-                onPressed: busy ? null : () => _list(folder, refresh: true),
-                icon: const Icon(Icons.refresh),
-              ),
+              const Icon(Icons.chevron_right, size: 20),
             ],
           ),
-          if (filtering)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: TextField(
-                autofocus: true,
-                decoration: const InputDecoration(hintText: '筛选当前目录'),
-                onChanged: (v) =>
-                    setState(() => query = v.trim().toLowerCase()),
-              ),
+        ),
+      );
+    },
+  );
+
+  Widget _scanProgress() => ListenableBuilder(
+    listenable: scan,
+    builder: (context, _) {
+      if (!scan.busy) return const SizedBox.shrink();
+      return ListTile(
+        dense: true,
+        leading: const Icon(Icons.folder_open_outlined, size: 20),
+        title: Text(scan.status, maxLines: 1, overflow: TextOverflow.ellipsis),
+        trailing: TextButton(onPressed: scan.stop, child: const Text('停止')),
+        onTap: manage,
+      );
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !filtering && folder.isEmpty,
+    onPopInvokedWithResult: (didPop, result) {
+      if (!didPop) _back();
+    },
+    child: ListenableBuilder(
+      listenable: LocalManager(),
+      builder: (context, _) {
+        final manager = LocalManager();
+        final comic = manager.find(id, ComicType.local);
+        final saved = comic?.downloadedChapters.toSet() ?? <String>{};
+        final query = search.text.trim().toLowerCase();
+        final items = <StorageEntry>[];
+        final files = <String>[];
+        int count = 0, readyCount = 0;
+        for (final e in entries) {
+          if (query.isNotEmpty && !e.label.toLowerCase().contains(query)) {
+            continue;
+          }
+          if (!e.directory) {
+            count++;
+            if (saved.contains(e.chapter)) {
+              readyCount++;
+              if (missingOnly) continue;
+            }
+            files.add(e.name);
+          }
+          items.add(e);
+        }
+        final folderCounts = <String, int>{};
+        final tasks = manager.downloadingTasks;
+        final queued = tasks
+            .whereType<LibraryDownloadTask>()
+            .where((task) => task.id == id)
+            .firstOrNull;
+        final inQueue = queued?.books.toSet() ?? const <String>{};
+        final caption = folder.isEmpty
+            ? (widget.server.bridge ? '服务器目录' : 'WebDAV 根目录')
+            : display;
+        final canManage = roots.isNotEmpty;
+        final hasFiles = entries.any((e) => !e.directory);
+        final stale = error != null && entries.isNotEmpty;
+        return Column(
+          children: [
+            Row(
+              children: [
+                if (folder.isNotEmpty)
+                  IconButton(
+                    tooltip: '上一级',
+                    onPressed: () {
+                      final parts = folder.split('/')..removeLast();
+                      _list(parts.join('/'));
+                    },
+                    icon: const Icon(Icons.arrow_upward),
+                  )
+                else
+                  const SizedBox(width: 16),
+                Expanded(
+                  child: Tooltip(
+                    message: caption,
+                    child: Text(
+                      caption,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
+                ),
+                if (folder.isEmpty)
+                  TextButton(
+                    onPressed: canManage ? manage : null,
+                    child: const Text('目录映射'),
+                  )
+                else
+                  IconButton(
+                    tooltip: '目录映射',
+                    onPressed: canManage ? manage : null,
+                    icon: const Icon(Icons.folder_copy_outlined),
+                  ),
+                IconButton(
+                  tooltip: filtering ? '关闭筛选' : '筛选当前目录',
+                  onPressed: filtering
+                      ? _back
+                      : () => setState(() => filtering = true),
+                  icon: Icon(filtering ? Icons.close : Icons.search),
+                ),
+                IconButton(
+                  tooltip: '刷新当前目录',
+                  onPressed: busy ? null : () => _list(folder, refresh: true),
+                  icon: const Icon(Icons.refresh),
+                ),
+              ],
             ),
-          if (busy) const LinearProgressIndicator(),
-          ListenableBuilder(
-            listenable: scan,
-            builder: (context, _) => scan.busy
-                ? InkWell(
-                    onTap: manage,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 6,
+            if (filtering)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                child: TextField(
+                  controller: search,
+                  autofocus: search.text.isEmpty,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    border: const OutlineInputBorder(),
+                    hintText: '筛选当前目录',
+                    suffixIcon: search.text.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: '清空',
+                            icon: const Icon(Icons.clear, size: 18),
+                            onPressed: () => setState(() {
+                              search.clear();
+                              browser.filters.remove(folder);
+                            }),
+                          ),
+                  ),
+                  onChanged: (v) => setState(() => browser.filters[folder] = v),
+                ),
+              ),
+            if (busy) const LinearProgressIndicator(minHeight: 2),
+            if (stale)
+              ListTile(
+                dense: true,
+                title: const Text('刷新失败，暂时显示上次的目录'),
+                trailing: TextButton(
+                  onPressed: () => _list(folder, refresh: true),
+                  child: const Text('重试'),
+                ),
+              ),
+            _scanProgress(),
+            if (tasks.isNotEmpty) _queue(tasks.first, tasks.length),
+            if (hasFiles)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '本机 $readyCount/$count',
+                        style: Theme.of(context).textTheme.labelMedium,
                       ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.folder_open_outlined, size: 18),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              scan.status,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                    ),
+                    FilterChip(
+                      label: const Text('只看未下载'),
+                      selected: missingOnly,
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (v) => setState(() => missingOnly = v),
+                    ),
+                    const SizedBox(width: 6),
+                    if (queued != null)
+                      TextButton(
+                        onPressed: showQueue,
+                        child: const Text('查看任务'),
+                      )
+                    else if (readyCount == count && count > 0)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 8),
+                        child: Text('已全部保存'),
+                      )
+                    else
+                      TextButton(
+                        onPressed: files.isEmpty || stale
+                            ? null
+                            : () => _select(files, saved),
+                        child: const Text('多选下载'),
+                      ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: RefreshIndicator(
+                onRefresh: () => _list(folder, refresh: true),
+                child: items.isEmpty
+                    ? CustomScrollView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        slivers: [
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(18),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      busy
+                                          ? '读取中…'
+                                          : error ??
+                                                (query.isNotEmpty && count == 0
+                                                    ? '没有匹配结果'
+                                                    : missingOnly && count > 0
+                                                    ? '当前章节都已保存在本机'
+                                                    : '目录中没有文件夹或 CBZ'),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    if (error != null)
+                                      TextButton(
+                                        onPressed: () =>
+                                            _list(folder, refresh: true),
+                                        child: const Text('重新加载'),
+                                      ),
+                                    if (missingOnly || query.isNotEmpty)
+                                      TextButton(
+                                        onPressed: () => setState(() {
+                                          missingOnly = false;
+                                          filtering = false;
+                                          search.clear();
+                                          browser.filters.remove(folder);
+                                        }),
+                                        child: const Text('显示全部'),
+                                      ),
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
                         ],
+                      )
+                    : ListView.builder(
+                        key: PageStorageKey((
+                          widget.server,
+                          folder,
+                          query.isNotEmpty,
+                          missingOnly,
+                        )),
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        itemCount: items.length,
+                        itemBuilder: (context, i) {
+                          final e = items[i];
+                          final path = pathOf(e.name);
+                          final ready =
+                              !e.directory && saved.contains(e.chapter);
+                          final pending = !ready && inQueue.contains(path);
+                          final localCount = e.directory
+                              ? folderCounts[path] ??= manager.offlineCount(
+                                  offlineSeriesId(
+                                    widget.server.cacheScope,
+                                    'files:$path',
+                                  ),
+                                )
+                              : 0;
+                          return ListTile(
+                            leading: Icon(
+                              e.directory
+                                  ? Icons.folder_outlined
+                                  : Icons.menu_book_outlined,
+                            ),
+                            title: Text(
+                              e.label,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: e.directory
+                                ? localCount == 0
+                                      ? null
+                                      : Text('本机已存 $localCount 章')
+                                : Text(
+                                    ready
+                                        ? (comic?.isMapped == true
+                                              ? '本地已关联 · 点击阅读'
+                                              : '手机已下载 · 点击阅读')
+                                        : pending
+                                        ? '已在下载队列'
+                                        : '下载原始 CBZ 到手机',
+                                  ),
+                            trailing: Icon(
+                              e.directory
+                                  ? Icons.chevron_right
+                                  : ready
+                                  ? Icons.check_circle_outline
+                                  : pending
+                                  ? Icons.downloading
+                                  : Icons.download_outlined,
+                              color: ready
+                                  ? Theme.of(context).colorScheme.primary
+                                  : null,
+                            ),
+                            onTap: e.directory
+                                ? () => _list(path)
+                                : pending
+                                ? showQueue
+                                : stale && !ready
+                                ? null
+                                : () => _open(path, comic),
+                          );
+                        },
                       ),
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
-          if (LocalManager().downloadingTasks.isNotEmpty)
-            ListTile(
-              leading: const Icon(Icons.downloading),
-              title: const Text('下载队列'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: showQueue,
+              ),
             ),
-          Expanded(
-            child: items.isEmpty
-                ? Center(
-                    child: Text(busy ? '读取中…' : error ?? '没有匹配的目录或 CBZ 文件'),
-                  )
-                : ListView.builder(
-                    key: PageStorageKey(folder),
-                    itemCount: items.length,
-                    itemBuilder: (context, i) {
-                      final e = items[i];
-                      final path = pathOf(e.name);
-                      final ready =
-                          !e.directory &&
-                          saved.contains(offlineChapterId(path));
-                      return ListTile(
-                        leading: Icon(
-                          e.directory
-                              ? Icons.folder_outlined
-                              : Icons.menu_book_outlined,
-                        ),
-                        title: Text(
-                          folder.isEmpty && widget.server.bridge
-                              ? roots[e.name] ?? e.name
-                              : e.name,
-                        ),
-                        subtitle: e.directory
-                            ? null
-                            : Text(
-                                ready
-                                    ? (comic?.isMapped == true
-                                          ? '本地已关联 · 点击阅读'
-                                          : '手机已下载 · 点击阅读')
-                                    : '下载原始 CBZ 到手机',
-                              ),
-                        trailing: Icon(
-                          e.directory
-                              ? Icons.chevron_right
-                              : ready
-                              ? Icons.check_circle_outline
-                              : Icons.download_outlined,
-                        ),
-                        onTap: () =>
-                            e.directory ? _list(path) : _open(path, comic),
-                      );
-                    },
-                  ),
-          ),
-        ],
-      );
-    },
+          ],
+        );
+      },
+    ),
   );
 }

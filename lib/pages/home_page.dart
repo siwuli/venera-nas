@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:venera/network/nas_library.dart';
 import 'package:flutter/material.dart';
 import 'package:sliver_tools/sliver_tools.dart';
@@ -143,9 +141,11 @@ class _SyncDataWidgetState extends State<_SyncDataWidget>
           ),
           child: ListTile(
             leading: const Icon(Icons.sync),
-            title: Text(DataSync().isUploading
-                ? 'Uploading WebDAV backup'.tl
-                : 'Checking WebDAV backup'.tl),
+            title: Text(
+              DataSync().isUploading
+                  ? 'Uploading WebDAV backup'.tl
+                  : 'Checking WebDAV backup'.tl,
+            ),
             trailing: const CircularProgressIndicator(
               strokeWidth: 2,
             ).fixWidth(18).fixHeight(18),
@@ -252,7 +252,6 @@ class _HistoryState extends State<_History> {
     HistoryManager().addListener(onHistoryChange);
     super.initState();
     NasLibrary.migrateHistories();
-    unawaited(NasLibrary.maybeRefreshIndex());
   }
 
   @override

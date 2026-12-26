@@ -7,15 +7,19 @@ import 'package:venera/network/storage_mapping.dart';
 import 'package:path/path.dart' as p;
 
 const count = 1567;
+int fileCount = count;
 const root = 'android://CARD:漫画/venera';
 
 class _Library extends LibraryConnection {
+  int requests = 0;
   _Library() : super({'serverId': 'test'});
   @override
   Future<List<Map>> storageMetadata(String folder) async {
+    requests++;
     assert(folder == 'books/作品');
     return [
-      for (var i = 1; i <= count; i++) {'name': '$i.cbz', 'sizeBytes': i * 100},
+      for (var i = 1; i <= fileCount; i++)
+        {'name': '$i.cbz', 'sizeBytes': i * 100},
     ];
   }
 }
@@ -71,7 +75,7 @@ class _Tree implements Directory {
     if (p.basename(path) == '长篇') {
       yield _Tree(p.join(path, '作品'));
     } else {
-      for (int i = 1; i <= count; i++) {
+      for (int i = 1; i <= fileCount; i++) {
         yield _Document(p.join(path, '$i.cbz'), listed: true);
       }
     }
@@ -104,6 +108,7 @@ Future<void> main() async {
         final scanner = MappingScanner(
           server,
           auto,
+          checkpoints: store,
           check: () {},
           status: (_) {},
         );
@@ -119,12 +124,57 @@ Future<void> main() async {
         print(
           'auto: ${folder.chapters.length} matched, ${scanner.skipped} skipped',
         );
+        scanner.acknowledge(folder);
+        store.finishScan(auto, success: true);
+        final reopened = MappingStore(db);
+        assert(reopened.lastScan(auto)! > 0);
+        assert(
+          reopened.lastScan(
+                StorageMapping(
+                  'other',
+                  auto.remote,
+                  auto.local,
+                  automatic: true,
+                ),
+              ) ==
+              null,
+        );
+        assert(
+          reopened.lastScan(
+                StorageMapping('test', auto.remote, 'other', automatic: true),
+              ) ==
+              null,
+        );
+        final cached = MappingScanner(
+          server,
+          auto,
+          check: () {},
+          status: (_) {},
+          checkpoints: reopened,
+        );
+        assert(await cached.scan().isEmpty && cached.unchanged == 1);
+        assert(_Handle.closed == count && server.requests == 1);
+        print('unchanged: 0 CBZ opens, 0 server index requests');
+        fileCount++;
+        final delta = MappingScanner(
+          server,
+          auto,
+          check: () {},
+          status: (_) {},
+          checkpoints: reopened,
+        );
+        final changed = await delta.scan().single;
+        assert(changed.chapters.length == fileCount);
+        assert(_Handle.closed == count + 1 && server.requests == 2);
+        print('one new file: 1 CBZ open, 1 server index request');
+        fileCount = count;
         store.save(StorageMapping('test', 'books', auto.local));
         final manual = store.plan(server, labels, root);
         assert(manual.length == 2 && !manual.first.automatic);
         final retry = MappingScanner(
           server,
           manual.first,
+          checkpoints: store,
           check: () {},
           status: (_) {},
         );
@@ -133,7 +183,18 @@ Future<void> main() async {
           again.chapters.length == count &&
               again.chapters.every((c) => c.matched),
         );
-        assert(_Handle.closed == count * 2);
+        assert(_Handle.closed == count * 2 + 1 && server.requests == 3);
+        retry.acknowledge(again);
+        final force = MappingScanner(
+          server,
+          manual.first,
+          check: () {},
+          status: (_) {},
+          checkpoints: store,
+          force: true,
+        );
+        assert((await force.scan().single).chapters.length == count);
+        assert(_Handle.closed == count * 3 + 1 && server.requests == 4);
         print(
           'manual: ${again.chapters.length} matched, ${retry.skipped} skipped',
         );

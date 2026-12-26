@@ -12,51 +12,69 @@ class StorageScan extends ChangeNotifier {
   final LibraryConnection server;
   final manager = LocalManager();
   Map<String, String> roots = {};
-  bool busy = false, _cancel = false, _disposed = false;
+  bool busy = false, _cancel = false;
   String status = '';
-  StorageScan(this.server);
+  static final _sessions = Expando<StorageScan>();
+  factory StorageScan(LibraryConnection server) =>
+      _sessions[server] ??= StorageScan._(server);
+  StorageScan._(this.server);
   List<StorageMapping> get plan =>
       manager.mappings.plan(server, roots, manager.path);
   void stop() => _cancel = true;
-  @override
-  void dispose() {
-    _disposed = true;
-    stop();
-    super.dispose();
-  }
 
-  static final _last = <String, DateTime>{};
-  Future<void> discover({bool refresh = false}) async {
-    final key = '${server.cacheScope}/${manager.path}';
-    final last = _last[key];
-    if (busy ||
-        (!refresh &&
-            last != null &&
-            DateTime.now().difference(last) < const Duration(minutes: 10))) {
-      return;
+  // A scan belongs to the connection. Changing tabs detaches the view,
+  // without abandoning the current folder or starting a second worker.
+  Future<void> discover() async {
+    if (busy || server != Nas.current) return;
+    final base = manager.path;
+    final pending = plan
+        .where((m) => manager.mappings.lastScan(m) == null)
+        .toList();
+    final available = <StorageMapping>[];
+    for (final m in pending) {
+      try {
+        if (!m.automatic || await Directory(m.local).exists()) available.add(m);
+      } catch (_) {
+        // Keep a failed permission check visible in the mapping screen.
+        available.add(m);
+      }
+      if (server != Nas.current || busy || manager.path != base) return;
     }
-    if (await scan(plan) && !_disposed) _last[key] = DateTime.now();
+    available.removeWhere((m) => manager.mappings.lastScan(m) != null);
+    if (available.isNotEmpty) await scan(available, automatic: true);
   }
 
-  Future<bool> scan(List<StorageMapping> mappings) async {
-    if (busy || _disposed) return false;
+  Future<bool> scan(
+    List<StorageMapping> mappings, {
+    bool force = false,
+    bool automatic = false,
+  }) async {
+    if (busy || server != Nas.current) return false;
     busy = true;
     _cancel = false;
     final base = manager.path;
     status = '正在识别本地漫画…';
     notifyListeners();
     final watch = Stopwatch()..start();
-    int count = 0, matched = 0, other = 0, removed = 0, found = 0;
+    int unchanged = 0,
+        count = 0,
+        matched = 0,
+        other = 0,
+        removed = 0,
+        found = 0;
     final issues = <String, int>{};
     String? sample;
     void add(String reason, int n) {
       if (n > 0) issues[reason] = (issues[reason] ?? 0) + n;
     }
 
+    StorageMapping? current;
     try {
       for (final m in mappings) {
+        current = m;
+        final beforeIssues = issues.values.fold<int>(0, (a, b) => a + b);
         void check() {
-          if (_cancel || _disposed) throw '扫描已停止，保留已完成的关联';
+          if (_cancel) throw '扫描已停止，保留已完成的关联';
           if (server != Nas.current ||
               server.cacheScope != m.scope ||
               base != manager.path) {
@@ -70,6 +88,8 @@ class StorageScan extends ChangeNotifier {
             add('目录不可用', 1);
             sample ??= m.local;
           }
+          if (!m.automatic) manager.mappings.finishScan(m, success: false);
+          // A missing automatic root might appear when a card is mounted.
           continue;
         }
         found++;
@@ -82,8 +102,11 @@ class StorageScan extends ChangeNotifier {
           m,
           check: check,
           overrides: overrides,
+          checkpoints: manager.mappings,
+          reuseKnown: automatic,
+          force: force,
           status: (s) {
-            if (!_disposed && watch.elapsedMilliseconds > 250) {
+            if (watch.elapsedMilliseconds > 250) {
               status = '已关联 $matched 章 · $s';
               notifyListeners();
               watch.reset();
@@ -100,6 +123,7 @@ class StorageScan extends ChangeNotifier {
             add(result, 1);
             continue;
           }
+          scanner.acknowledge(folder);
           count++;
           final n = folder.chapters.where((c) => c.matched).length;
           matched += n;
@@ -133,6 +157,7 @@ class StorageScan extends ChangeNotifier {
             removed++;
           }
         }
+        unchanged += scanner.unchanged;
         add('空文件', scanner.empty);
         add('超过 1 GiB', scanner.oversize);
         add('未写完', scanner.partial);
@@ -142,10 +167,21 @@ class StorageScan extends ChangeNotifier {
         add('无法读取', scanner.unreadable);
         add('核对失败', scanner.errors);
         sample ??= scanner.firstFailure;
+        check();
+        manager.mappings.finishScan(
+          m,
+          success: issues.values.fold<int>(0, (a, b) => a + b) == beforeIssues,
+        );
       }
       status = [
-        if (found == 0) '未找到同名本地目录' else '扫描完成 · $count 个目录',
-        '已关联 $matched 章',
+        if (found == 0)
+          '未找到同名本地目录'
+        else if (count == 0 && removed == 0 && unchanged > 0 && issues.isEmpty)
+          '没有新增或移除的文件'
+        else
+          '已核对 $count 个目录',
+        if (unchanged > 0) '沿用 $unchanged 个目录的记录',
+        if (matched > 0) '已关联 $matched 章',
         if (other > 0) '仅本地 $other 章',
         if (removed > 0) '失效记录 $removed 条',
         for (final e in issues.entries) '${e.key} ${e.value} 项',
@@ -153,11 +189,21 @@ class StorageScan extends ChangeNotifier {
       ].join(' · ');
       return sample == null;
     } catch (e) {
+      if (server == Nas.current && base == manager.path && current != null) {
+        manager.mappings.finishScan(current, success: false);
+        if (_cancel && automatic) {
+          for (final m in mappings) {
+            if (manager.mappings.lastScan(m) == null) {
+              manager.mappings.finishScan(m, success: false);
+            }
+          }
+        }
+      }
       status = e is String ? e : '扫描中断，请检查目录授权和连接';
       return false;
     } finally {
       busy = false;
-      if (!_disposed) notifyListeners();
+      notifyListeners();
     }
   }
 }
@@ -271,9 +317,17 @@ class _StorageMappingsState extends State<StorageMappings> {
           return;
         }
         store.unlink(m);
-        status = '已恢复自动映射，点「重新扫描」更新书库';
+        status = '已恢复自动映射，请扫描变动以更新书库';
       });
     }
+  }
+
+  String lastCheck(StorageMapping m) {
+    final last = store.lastScan(m);
+    if (last == null) return '尚未发现本地目录';
+    if (last == 0) return '未全部完成，可继续扫描';
+    final date = DateTime.fromMillisecondsSinceEpoch(last);
+    return '上次完成 ${date.toString().substring(0, 16)}';
   }
 
   @override
@@ -288,7 +342,9 @@ class _StorageMappingsState extends State<StorageMappings> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            const Text('自动识别本地下载目录下的同名文件夹，不复制、不解压。文件放在其他位置时，再选择自定义目录。'),
+            const Text(
+              '首次自动识别同名目录。手动增删文件后，点「扫描变动」。同名替换、服务器改名或重新关联时，使用「完整核对」。扫描不会复制或解压漫画。',
+            ),
             const SizedBox(height: 8),
             ListTile(title: const Text('本地下载目录'), subtitle: Text(manager.path)),
             for (final folder in choices)
@@ -314,7 +370,7 @@ class _StorageMappingsState extends State<StorageMappings> {
             else if (!choosing && maps.isNotEmpty)
               FilledButton.tonal(
                 onPressed: () => run.scan(maps),
-                child: const Text('重新扫描'),
+                child: const Text('扫描全部目录的变动'),
               ),
             for (final m in maps)
               Card(
@@ -325,7 +381,7 @@ class _StorageMappingsState extends State<StorageMappings> {
                       title: Text(
                         '${label(m.remote)} · ${m.automatic ? "自动" : "自定义"}',
                       ),
-                      subtitle: Text(m.local),
+                      subtitle: Text('${m.local}\n${lastCheck(m)}'),
                     ),
                     Wrap(
                       children: [
@@ -340,7 +396,13 @@ class _StorageMappingsState extends State<StorageMappings> {
                           ),
                         FilledButton.tonal(
                           onPressed: busy ? null : () => run.scan([m]),
-                          child: const Text('扫描'),
+                          child: const Text('扫描变动'),
+                        ),
+                        TextButton(
+                          onPressed: busy
+                              ? null
+                              : () => run.scan([m], force: true),
+                          child: const Text('完整核对'),
                         ),
                       ],
                     ),

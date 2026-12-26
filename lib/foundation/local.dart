@@ -474,6 +474,17 @@ class LocalManager with ChangeNotifier {
     return res.map((row) => LocalComic.fromRow(row)).toList();
   }
 
+  // Only the visible server folders need badges. Reading one column avoids
+  // deserializing every cover, chapter title and tag in the local library.
+  int offlineCount(String id) {
+    final row = _db.select(
+      'SELECT downloadedChapters FROM comics WHERE id=? AND comic_type=?',
+      [id, ComicType.local.value],
+    ).firstOrNull;
+    if (row == null) return 0;
+    return (jsonDecode(row[0] as String) as List).length;
+  }
+
   LocalComic? find(String id, ComicType comicType) {
     final res = _db.select(
       'SELECT * FROM comics WHERE id = ? AND comic_type = ?;',

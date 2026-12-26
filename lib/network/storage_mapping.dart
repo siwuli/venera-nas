@@ -28,6 +28,7 @@ class StorageMapping {
     this.local, {
     this.automatic = false,
   });
+  String get scanKey => jsonEncode([scope, remote, local, automatic]);
   bool includes(String folder) => _below(folder, remote);
   Future<Directory> directory(String folder, {bool create = false}) async {
     if (!includes(folder)) throw '超出映射目录';
@@ -92,6 +93,68 @@ class MappingStore {
     db.execute(
       'CREATE INDEX IF NOT EXISTS storage_tags_scope ON storage_tags(scope)',
     );
+    db.execute('''CREATE TABLE IF NOT EXISTS storage_discovery(
+      mapping TEXT PRIMARY KEY, finished INTEGER)''');
+    db.execute('''CREATE TABLE IF NOT EXISTS storage_folder_cache(
+      series TEXT PRIMARY KEY, signature TEXT, mapping TEXT, sizes TEXT)''');
+  }
+
+  // Saved locally: a reconnect or process restart must not start a new crawl.
+  // Zero records an explicit stop or a failed pass, retried only on demand.
+  int? lastScan(StorageMapping m) =>
+      db.select('SELECT finished FROM storage_discovery WHERE mapping=?', [
+            m.scanKey,
+          ]).firstOrNull?['finished']
+          as int?;
+
+  void finishScan(StorageMapping m, {required bool success}) => db.execute(
+    'INSERT OR REPLACE INTO storage_discovery VALUES(?,?)',
+    [m.scanKey, success ? DateTime.now().millisecondsSinceEpoch : 0],
+  );
+
+  bool checked(String series, String signature) => db.select(
+    'SELECT 1 FROM storage_folder_cache WHERE series=? AND signature=?',
+    [series, signature],
+  ).isNotEmpty;
+
+  // NAS 22 recorded mapped files before it recorded directory signatures.
+  // Reuse only exact paths with confirmed remote chapter keys on upgrade.
+  bool knownFiles(
+    String id,
+    String folder,
+    Map<String, File> files,
+    List<String> names,
+  ) {
+    if (db.select('SELECT 1 FROM storage_folder_cache WHERE series=?', [
+      id,
+    ]).isNotEmpty) {
+      return false;
+    }
+    final refs = this.files(id);
+    if (refs.length != names.length) return false;
+    return names.every(
+      (n) => refs[offlineChapterId(_join(folder, n))] == files[n]!.path,
+    );
+  }
+
+  void rememberCheck(
+    String series,
+    String signature,
+    StorageMapping mapping,
+    Map<String, int> sizes,
+  ) => db.execute(
+    'INSERT OR REPLACE INTO storage_folder_cache VALUES(?,?,?,?)',
+    [series, signature, mapping.scanKey, jsonEncode(sizes)],
+  );
+
+  Map<String, int> checkedSizes(String series, StorageMapping mapping) {
+    final row = db.select(
+      'SELECT sizes FROM storage_folder_cache WHERE series=? AND mapping=?',
+      [series, mapping.scanKey],
+    ).firstOrNull;
+    return row == null
+        ? const {}
+        : Map<String, int>.from(jsonDecode(row[0] as String));
   }
 
   final _matches = <String, Map<String, SourceCopy>>{};
@@ -301,6 +364,7 @@ class MappingStore {
     [id, key, path],
   );
   void clear(String id, [String? key]) {
+    db.execute('DELETE FROM storage_folder_cache WHERE series=?', [id]);
     _matches.clear();
     if (key == null) {
       db.execute('DELETE FROM storage_tags WHERE series=?', [id]);
@@ -412,6 +476,24 @@ class MappingScanner {
   int conflicts = 0, hashes = 0, errors = 0;
   String? firstFailure;
   final List<StorageMapping> overrides;
+  final MappingStore? checkpoints;
+  int unchanged = 0;
+  String? _signature;
+  final _verifiedSizes = <String, int>{};
+  // Save only after the consumer has successfully committed the folder.
+  void acknowledge(ScannedFolder folder) {
+    final signature = _signature;
+    if (signature != null) {
+      checkpoints?.rememberCheck(
+        offlineSeriesId(mapping.scope, 'files:${folder.folder}'),
+        signature,
+        mapping,
+        _verifiedSizes,
+      );
+    }
+  }
+
+  final bool force, reuseKnown;
   final visited = <String>{};
   final _children = <String, Set<String>>{};
 
@@ -447,6 +529,9 @@ class MappingScanner {
     required this.check,
     required this.status,
     this.overrides = const [],
+    this.checkpoints,
+    this.force = false,
+    this.reuseKnown = false,
   });
 
   Stream<ScannedFolder> scan({String? onlyFolder}) async* {
@@ -491,6 +576,44 @@ class MappingScanner {
       visited.add(folder);
       check();
       try {
+        _signature = null;
+        _verifiedSizes.clear();
+        Map<String, int> prior = const {};
+        // A quick pass compares directory entries, never opens the archives
+        // in an unchanged directory. Full verification bypasses this shortcut.
+        final skippedBefore = skipped;
+        final conflictsBefore = conflicts;
+        final unreadableBefore = unreadable;
+        if (checkpoints != null) {
+          final names = files.keys.toList()..sort();
+          final signature = sha256
+              .convert(
+                utf8.encode(
+                  jsonEncode([
+                    mapping.scanKey,
+                    folder,
+                    server.storageIndex,
+                    names,
+                  ]),
+                ),
+              )
+              .toString();
+          final id = offlineSeriesId(mapping.scope, 'files:$folder');
+          if (!force && checkpoints!.checked(id, signature)) {
+            unchanged++;
+            continue;
+          }
+          if (!force &&
+              reuseKnown &&
+              !names.any((n) => n.endsWith('.partial')) &&
+              checkpoints!.knownFiles(id, folder, files, local)) {
+            checkpoints!.rememberCheck(id, signature, mapping, const {});
+            unchanged++;
+            continue;
+          }
+          if (!force) prior = checkpoints!.checkedSizes(id, mapping);
+          _signature = signature;
+        }
         final marker = files[OfflineLayout.marker];
         if (marker != null) {
           final file = scanFile(marker);
@@ -536,7 +659,10 @@ class MappingScanner {
           final int bytes;
           try {
             file = scanFile(files[name]!);
-            bytes = await scanSize(file);
+            final previous = prior[name];
+            bytes = previous != null && byName[name]?['sizeBytes'] == previous
+                ? previous
+                : await scanSize(file);
           } catch (_) {
             unreadable++;
             firstFailure ??= _join(folder, name);
@@ -600,6 +726,7 @@ class MappingScanner {
           }
           if (match == null && (indexed != null || exact != null)) conflicts++;
           final remoteName = match?['name'] as String? ?? name;
+          if (match != null && remoteName == name) _verifiedSizes[name] = bytes;
           final full = _join(folder, remoteName);
           final key = offlineChapterId(
             match == null ? 'local-only:$full' : full,
@@ -634,6 +761,11 @@ class MappingScanner {
               ).hasMatch(n),
             )
             .firstOrNull;
+        if (skippedBefore != skipped || conflictsBefore != conflicts) {
+          _signature = null;
+        }
+        // Partial access is not evidence that earlier chapters were deleted.
+        if (unreadableBefore != unreadable) continue;
         if (chapters.isNotEmpty) {
           yield ScannedFolder(
             folder,
